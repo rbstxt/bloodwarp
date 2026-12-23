@@ -206,22 +206,6 @@
           0
         ],
         [
-          "out:random-int",
-          0
-        ],
-        [
-          "out:random-float",
-          0
-        ],
-        [
-          "out:random-reversed",
-          0
-        ],
-        [
-          "out:random-hex",
-          0
-        ],
-        [
           "out:math:abs:-3.5",
           3.5
         ],

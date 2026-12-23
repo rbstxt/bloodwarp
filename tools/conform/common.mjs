@@ -7,7 +7,7 @@ const req = createRequire(new URL('../ref/package.json', import.meta.url));
 export const { chromium } = req('playwright-core');
 export const root = new URL('../../', import.meta.url).pathname;
 export const corpus = JSON.parse(readFileSync(root + 'tools/corpus/projects.json', 'utf8'));
-export const allIds = [...corpus.movie, ...corpus['3d']];
+export const allIds = Object.values(corpus).flat();
 export const scenarios = existsSync(root + 'tools/conform/scenarios.json') ? JSON.parse(readFileSync(root + 'tools/conform/scenarios.json', 'utf8')) : {};
 
 export function parseArgs(argv = process.argv.slice(2)) {

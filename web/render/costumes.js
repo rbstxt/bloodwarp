@@ -1,6 +1,7 @@
 // MPL-2.0. Costume skin, SVG MIP and atlas logic ported from scratch-render BitmapSkin.js, SVGSkin.js and scratch-svg-renderer.
 import {Silhouette} from './silhouette.js';
 import {loadSvgString, serializeSvgToString} from './svg/load-svg.js';
+import {findCover} from './cover.js';
 import {getScratchFonts} from './fonts.js';
 import {createTexture, uploadTexture} from './gl.js';
 
@@ -127,17 +128,7 @@ class TextureAtlas {
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
         gl.texSubImage2D(gl.TEXTURE_2D, 0, spot.x, spot.y, gl.RGBA, gl.UNSIGNED_BYTE, this._paddedSource(source, w, h));
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-        return {
-            page,
-            x: spot.x + PAD,
-            y: spot.y + PAD,
-            w,
-            h,
-            u0: (spot.x + PAD) / this.pageSize,
-            v0: (spot.y + PAD) / this.pageSize,
-            u1: (spot.x + PAD + w) / this.pageSize,
-            v1: (spot.y + PAD + h) / this.pageSize
-        };
+        return {page, x: spot.x + PAD, y: spot.y + PAD};
     }
 }
 
@@ -190,7 +181,8 @@ export class CostumeStore {
     // Pictures drawn since the last call may still be waiting in a batch, so they are kept.
     nextPass () { this.time++; }
 
-    _store (costume, level, source, width, height, mipScale) {
+    // `region` is the part of the whole picture that `source` holds: left, top, and the whole size.
+    _store (costume, level, source, width, height, region = [0, 0, width, height]) {
         const entry = this.atlas.insert(source, width, height);
         let holder = entry && entry.page;
         if (!holder) {
@@ -202,13 +194,15 @@ export class CostumeStore {
             this.holders.add(holder);
             this.bytes += holder.bytes;
         }
+        const size = this.atlas.pageSize, [left, top, wholeWidth, wholeHeight] = region;
+        const x = entry ? entry.x : 0, y = entry ? entry.y : 0, w = entry ? size : width, h = entry ? size : height;
         const variant = {
-            texture: holder.texture, holder, costume, level, width, height, mipScale,
+            texture: holder.texture, holder, costume, level, width, height,
             // Size of the whole texture, for sampling single texels.
-            textureWidth: entry ? this.atlas.pageSize : width,
-            textureHeight: entry ? this.atlas.pageSize : height,
-            u: entry ? entry.u0 : 0, v: entry ? entry.v0 : 0,
-            uw: entry ? entry.u1 - entry.u0 : 1, vh: entry ? entry.v1 - entry.v0 : 1
+            textureWidth: w, textureHeight: h,
+            // Where the whole costume would lie in the texture, and the part that is really there.
+            u: (x - left) / w, v: (y - top) / h, uw: wholeWidth / w, vh: wholeHeight / h,
+            u0: x / w, v0: y / h, u1: (x + width) / w, v1: (y + height) / h
         };
         holder.variants.push(variant);
         holder.lastUse = this.time;
@@ -313,16 +307,28 @@ export class CostumeStore {
         return costume;
     }
 
-    // The canvas is shared: use the picture before the next call.
-    _rasterizeSvgMIP (costume, mipScale) {
+    // Draws the whole costume, or only the texels of `region`. The canvas is shared: use the picture
+    // before the next call.
+    _rasterizeSvgMIP (costume, mipScale, region = null) {
         const canvas = this.canvas;
-        canvas.width = costume.width * mipScale;
-        canvas.height = costume.height * mipScale;
+        canvas.width = region ? region[4] : costume.width * mipScale;
+        canvas.height = region ? region[5] : costume.height * mipScale;
         if (canvas.width <= 0 || canvas.height <= 0 || costume.source.naturalWidth <= 0 || costume.source.naturalHeight <= 0) return null;
         const context = canvas.getContext('2d');
-        context.setTransform(mipScale, 0, 0, mipScale, 0, 0);
+        context.setTransform(mipScale, 0, 0, mipScale, region ? -region[0] : 0, region ? -region[1] : 0);
         context.drawImage(costume.source, 0, 0);
         return canvas;
+    }
+
+    // Movies put one small drawing on a costume larger than the stage. Only the part with the
+    // drawing needs a texture.
+    _visibleRegion (costume, mipScale) {
+        const width = Math.floor(costume.width * mipScale), height = Math.floor(costume.height * mipScale);
+        if (width * height < 200000 || costume.source.naturalWidth <= 0 || costume.source.naturalHeight <= 0) return null;
+        const {box} = costume.cover ||= findCover(costume);
+        if (!box.length) return [0, 0, width, height, 1, 1];
+        const left = Math.floor(box[0] * width), top = Math.floor(box[1] * height);
+        return [left, top, width, height, Math.ceil(box[2] * width) - left, Math.ceil(box[3] * height) - top];
     }
 
     variantFor (costume, scaleX = 100, scaleY = 100) {
@@ -338,18 +344,19 @@ export class CostumeStore {
             variant.holder.lastUse = this.time;
             return variant;
         }
-        if (costume.type === 'bitmap') return this._store(costume, 0, costume.source, costume.pixelWidth, costume.pixelHeight, 1);
+        if (costume.type === 'bitmap') return this._store(costume, 0, costume.source, costume.pixelWidth, costume.pixelHeight);
 
         if (!costume.imageLoaded || (costume.emptyMips && costume.emptyMips.has(level))) return null;
         const mipScale = Math.pow(2, level - INDEX_OFFSET);
-        const canvas = this._rasterizeSvgMIP(costume, mipScale);
+        const region = this._visibleRegion(costume, mipScale);
+        const canvas = this._rasterizeSvgMIP(costume, mipScale, region);
         if (!canvas) {
             // Less than a pixel at this scale. Remember it: queries ask again for every pixel.
             (costume.emptyMips ||= new Set()).add(level);
             return null;
         }
         costume.largestMIPScale = Math.max(costume.largestMIPScale, mipScale);
-        return this._store(costume, level, canvas, canvas.width, canvas.height, mipScale);
+        return this._store(costume, level, canvas, canvas.width, canvas.height, region || undefined);
     }
 
     // As in SVGSkin, the outline comes from the largest picture made so far. It is read from the

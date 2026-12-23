@@ -1,5 +1,5 @@
 // MPL-2.0. WebGL renderer behaviour ported from TurboWarp scratch-render.
-import {findCover, moveBox} from './cover.js';
+import {findCover, gridCover, moveBox} from './cover.js';
 import {tightBounds} from './hull.js';
 import {ortho, Affine, computeDrawableAffine, moveDrawableAffine, aabbFromAffine, Bounds} from './math.js';
 import {EFFECT_NAMES, convertEffects, effectMask, transformColor, transformPoint} from './effects.js';
@@ -10,7 +10,7 @@ import {createProgram, spriteSources, uniformLocations, createTexture, setTextur
 
 const FLOATS_PER_LINE = 10;
 const LINE_CAP_FLOATS = 65536;
-const INSTANCE_STRIDE = 32;
+const INSTANCE_STRIDE = 36;
 const INSTANCE_CAPACITY = 8192;
 const BG = [1, 1, 1, 1];
 
@@ -26,10 +26,12 @@ in vec2 a_skinSize;
 in vec4 a_place;
 in vec4 a_texture;
 in vec4 a_part;
+in vec4 a_limit;
 out vec2 v_texCoord;
 flat out vec4 v_uvRect;
 flat out vec4 v_fx1;
 flat out vec4 v_texture;
+flat out vec4 v_limit;
 #ifdef EFFECTS
 flat out vec4 v_fx0;
 flat out vec2 v_skinSize;
@@ -44,6 +46,7 @@ void main() {
     v_uvRect = a_uvRect;
     v_fx1 = a_fx1;
     v_texture = a_texture;
+    v_limit = a_limit;
 #ifdef EFFECTS
     v_fx0 = a_fx0;
     v_skinSize = a_skinSize;
@@ -56,6 +59,7 @@ const INSTANCED_FRAG = `#version 300 es
 precision highp float;
 uniform sampler2D u_skins[16];
 in vec2 v_texCoord;
+flat in vec4 v_limit; // the texels of this costume: left, top, right, bottom
 flat in vec4 v_texture; // slot, unused, texture size
 flat in vec4 v_uvRect;
 flat in vec4 v_fx1; // mosaic, brightness, ghost, mask
@@ -119,12 +123,16 @@ void main() {
         at = kCenter + r * (vec / vecLength) * kCenter;
     }
 #endif
-    vec2 uv = clamp(v_uvRect.xy + at * v_uvRect.zw, v_uvRect.xy, v_uvRect.xy + v_uvRect.zw);
+    vec2 uv = clamp(v_uvRect.xy + at * v_uvRect.zw, v_limit.xy, v_limit.zw);
     if ((mask & 128) != 0) { // nearest: the middle of a texel is that texel alone
         vec2 size = v_texture.zw;
-        uv = (min(floor(uv * size), size * (v_uvRect.xy + v_uvRect.zw) - 0.5) + kCenter) / size;
+        uv = (min(floor(uv * size), size * v_limit.zw - 0.5) + kCenter) / size;
     }
     color = skin(uv);
+    if (color.a == 0.0) {
+        color = vec4(0.0);
+        return;
+    }
     if ((mask & 33) != 0) {
         color.rgb = clamp(color.rgb / (color.a + epsilon), 0.0, 1.0);
 #ifdef EFFECTS
@@ -267,6 +275,7 @@ class Renderer {
         attr(8, 4, 20); // scale and offset from stage to clip space
         attr(9, 4, 24); // texture slot and size
         attr(10, 4, 28); // part of the costume to draw
+        attr(11, 4, 32); // edges of the costume in the texture
         gl.bindVertexArray(null);
 
         // Pen line geometry and attributes.
@@ -300,7 +309,7 @@ class Renderer {
 
         this.instancePrograms = ['', '#define EFFECTS\n'].map(define => {
             const program = createProgram(gl, ...[INSTANCED_VERT, INSTANCED_FRAG].map(source => source.replace('es\n', `es\n${define}`)), {
-                a_texCoord: 1, a_modelA: 2, a_modelB: 3, a_uvRect: 4, a_fx0: 5, a_fx1: 6, a_skinSize: 7, a_place: 8, a_texture: 9, a_part: 10
+                a_texCoord: 1, a_modelA: 2, a_modelB: 3, a_uvRect: 4, a_fx0: 5, a_fx1: 6, a_skinSize: 7, a_place: 8, a_texture: 9, a_part: 10, a_limit: 11
             });
             gl.useProgram(program);
             gl.uniform1iv(gl.getUniformLocation(program, 'u_skins'), Array.from({length: TEXTURE_SLOTS}, (_, i) => i));
@@ -529,9 +538,6 @@ class Renderer {
         const gl = this.gl;
         gl.useProgram(this.lineProgram);
         gl.uniform2f(this.lineUniforms.u_stageSize, this.penWidth, this.penHeight);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, this.penTexture);
-        gl.uniform1i(this.lineUniforms.u_skin, 0);
         gl.bindVertexArray(this.lineVAO);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.lineDataBuffer);
         const byteOffset = first * FLOATS_PER_LINE * 4;
@@ -609,16 +615,20 @@ class Renderer {
     }
 
     _visibleParts (state, costume) {
-        const {cover} = costume;
-        if ((state.mask & MOVING_EFFECTS) === 0) return state.renderDirection % 90 === 0 ? cover.cells : cover.box;
-        const fisheye = state.fx[1], whirl = state.fx[2];
+        const {cover} = costume, moving = (state.mask & MOVING_EFFECTS) !== 0;
+        if (!moving && state.renderDirection % 90 === 0) return cover.cells;
+        const fisheye = moving ? state.fx[1] : 1, whirl = moving ? state.fx[2] : 0;
         if (fisheye < 0.05) return WHOLE;
-        if (!cover.moved || cover.fisheye !== fisheye || cover.whirl !== whirl) {
-            cover.moved = moveBox(cover.box, fisheye, whirl !== 0);
+        if (cover.fisheye !== fisheye || cover.whirl !== whirl) {
             cover.fisheye = fisheye;
             cover.whirl = whirl;
+            cover.moved = moving ? moveBox(cover.box, fisheye, whirl !== 0) : cover.box;
+            cover.grid = null;
         }
-        return cover.moved;
+        // Many pieces are worth it only for something large.
+        const large = state.bounds.width * state.bounds.height > this.stageWidth * this.stageHeight / 4;
+        if (whirl !== 0 || !large) return cover.moved;
+        return cover.grid ||= gridCover(cover, cover.moved, fisheye);
     }
 
     // Pictures from up to TEXTURE_SLOTS textures go out in one draw.
@@ -641,6 +651,7 @@ class Renderer {
         d[at + 20] = scaleX; d[at + 21] = scaleY; d[at + 22] = offsetX; d[at + 23] = offsetY;
         d[at + 24] = slot; d[at + 26] = variant.textureWidth; d[at + 27] = variant.textureHeight;
         d[at + 28] = parts[part]; d[at + 29] = parts[part + 1]; d[at + 30] = parts[part + 2]; d[at + 31] = parts[part + 3];
+        d[at + 32] = variant.u0; d[at + 33] = variant.v0; d[at + 34] = variant.u1; d[at + 35] = variant.v1;
         if (this.batchCount === INSTANCE_CAPACITY) this._flushInstances();
     }
 

@@ -38,7 +38,8 @@ export const findCover = costume => {
             filled[y0 + x0] = filled[y0 + x1] = filled[y1 + x0] = filled[y1 + x1] = 1;
         }
     }
-    if (right < 0) return {box: [], cells: []};
+    if (right < 0) return {box: [], cells: [], filled};
+    const kept = filled.slice();
     const box = [
         Math.max(0, (left - MARGIN) / w), Math.max(0, (top - MARGIN) / h),
         Math.min(1, (right + 1 + MARGIN) / w), Math.min(1, (bottom + 1 + MARGIN) / h)
@@ -62,7 +63,7 @@ export const findCover = costume => {
         }
     }
     const worth = cells.length <= MOST * 4 && area < (box[2] - box[0]) * (box[3] - box[1]) * 0.8;
-    return {box, cells: worth ? cells : box};
+    return {box, cells: worth ? cells : box, filled: kept};
 };
 
 /**
@@ -96,4 +97,43 @@ export const moveBox = (box, fisheye, whirled) => {
     const slack = 0.01 + (gap / 2);
     const place = v => Math.max(0, Math.min(1, (v + 1) / 2));
     return [place(x0 - slack), place(y0 - slack), place(x1 + slack), place(y1 + slack)];
+};
+
+const GRID = 6;
+
+/**
+ * Splits `box` (already moved by the fisheye) into a grid and keeps the squares with something to
+ * see. Neighbours share their corners exactly, so rotated pieces leave no gaps between them.
+ */
+export const gridCover = (cover, box, fisheye) => {
+    if (!box.length) return box;
+    const {filled} = cover, parts = [];
+    const lines = [0, 1].map(axis => Array.from({length: GRID + 1}, (_, i) => box[axis] + ((box[axis + 2] - box[axis]) * i / GRID)));
+    const cell = v => Math.max(0, Math.min(CELLS - 1, Math.floor(v * CELLS)));
+    for (let j = 0; j < GRID; j++) {
+        for (let i = 0; i < GRID; i++) {
+            const left = lines[0][i], right = lines[0][i + 1], top = lines[1][j], bottom = lines[1][j + 1];
+            let x0 = left, x1 = right, y0 = top, y1 = bottom;
+            if (fisheye !== 1) {
+                x0 = y0 = Infinity; x1 = y1 = -Infinity;
+                let gap = 0, lastX = 0, lastY = 0;
+                for (let k = 0; k <= 16; k++) {
+                    const side = Math.min(3, k >> 2), t = (k / 4) - side;
+                    const x = ((side === 0 ? left + ((right - left) * t) : side === 1 ? right : side === 2 ? right - ((right - left) * t) : left) * 2) - 1;
+                    const y = ((side === 0 ? top : side === 1 ? top + ((bottom - top) * t) : side === 2 ? bottom : bottom - ((bottom - top) * t)) * 2) - 1;
+                    const length = Math.hypot(x, y);
+                    const scale = length > 0 && length < 1 ? Math.pow(length, fisheye - 1) : 1;
+                    const ax = ((x * scale) + 1) / 2, ay = ((y * scale) + 1) / 2;
+                    if (k) gap = Math.max(gap, Math.hypot(ax - lastX, ay - lastY));
+                    lastX = ax; lastY = ay;
+                    x0 = Math.min(x0, ax); x1 = Math.max(x1, ax); y0 = Math.min(y0, ay); y1 = Math.max(y1, ay);
+                }
+                x0 -= gap / 2; x1 += gap / 2; y0 -= gap / 2; y1 += gap / 2;
+            }
+            let seen = false;
+            for (let y = cell(y0); y <= cell(y1) && !seen; y++) for (let x = cell(x0); x <= cell(x1); x++) if (filled[(y * CELLS) + x]) { seen = true; break; }
+            if (seen) parts.push(left, top, right, bottom);
+        }
+    }
+    return parts.length <= GRID * GRID * 4 * 0.7 ? parts : box;
 };
