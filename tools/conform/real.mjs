@@ -53,7 +53,8 @@ export function buildReport(entries) {
       usesAllTime = tw.cpuMedian > TIME_BOUND_MS && bw.cpuMedian > TIME_BOUND_MS &&
         tw.passesMedian > REPEATS && bw.passesMedian > REPEATS;
       if (usesAllTime) {
-        ratio = bw.passesMedian / tw.passesMedian;
+        // By the millisecond: a slow pass can overrun the frame, and then more of them fit only on paper.
+        ratio = (bw.passesMedian / bw.cpuMedian) / (tw.passesMedian / tw.cpuMedian);
         note = `uses all its time; passes/frame ${fmt(tw.passesMedian, 0)} -> ${fmt(bw.passesMedian, 0)}`;
       } else if (bw.cpuMedian > 0) {
         ratio = tw.cpuMedian / bw.cpuMedian;
@@ -97,7 +98,7 @@ export function buildReport(entries) {
     const ratioCell = row.ratio == null ? '-' : `${fmt(row.ratio, 2)}x${row.usesAllTime ? ' (passes)' : ''}`;
     lines.push(`| ${markdownCell(row.id)} | ${markdownCell(row.title || '-')} | ${twCell} | ${bwCell} | ${ratioCell} | ${markdownCell(row.note)} |`);
   }
-  lines.push('', 'Ratios compare medians, TurboWarp ms / Bloodwarp ms, so one long stall shows under max and not in the ratio; rows marked uses all its time show Bloodwarp passes / TurboWarp passes instead.', '');
+  lines.push('', 'Ratios compare medians, TurboWarp ms / Bloodwarp ms, so one long stall shows under max and not in the ratio; rows marked uses all its time compare passes per millisecond instead.', '');
   lines.push(`**Summary:** median ratio ${fmt(summary.medianRatio, 2)}x over ${summary.compared} compared projects; at least 2x: ${summary.atLeast2x}; at least 5x: ${summary.atLeast5x}; below 1x: ${summary.below1x}; failed: ${summary.failed}.`);
   return { rows, summary, markdown: lines.join('\n') };
 }
