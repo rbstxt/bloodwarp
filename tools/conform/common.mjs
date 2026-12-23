@@ -38,9 +38,14 @@ export async function openProject(browser, server, engine, id, { virtual = false
   const page = await browser.newPage({ viewport: { width: 480, height: 360 } });
   const errors = [];
   page.on('pageerror', e => errors.push(String(e).slice(0, 500)));
-  await page.goto(`http://127.0.0.1:${server.address().port}/${pagePath(engine)}`);
-  const info = await page.evaluate(([id, virtual, seed]) => ref.load(id, { virtual, seed }), [id, virtual, seed]);
-  return { page, info, errors };
+  try {
+    await page.goto(`http://127.0.0.1:${server.address().port}/${pagePath(engine)}`);
+    const info = await page.evaluate(([id, virtual, seed]) => ref.load(id, { virtual, seed }), [id, virtual, seed]);
+    return { page, info, errors };
+  } catch (e) {
+    await page.close().catch(() => {});
+    throw e;
+  }
 }
 export function scenarioFor(id) {
   return scenarios.projects?.[id] ?? { loadingEnd: 1, actions: [], confidence: 'missing' };

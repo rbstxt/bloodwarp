@@ -1,0 +1,212 @@
+// usage: node tools/conform/real.mjs [--frames 75] [--skip 30] [ids...]
+// Real-clock comparison with TurboWarp, one engine at a time so they never share the CPU.
+import { appendFileSync, readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import { serve } from '../ref/server.mjs';
+import { corpus, allIds, launch, openProject, parseArgs, median, quantile, round, writeJson, root } from './common.mjs';
+
+const LOAD_TIMEOUT_MS = 30000;
+const LIMIT_MS = 6000;
+const PERIOD_MS = 1000 / 30;
+const TIME_BOUND_MS = 20;
+
+const fmt = (x, digits = 2) => x == null || !Number.isFinite(x) ? '-' : x.toFixed(digits);
+const markdownCell = value => String(value ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
+
+// Per-frame statistics over the frames after `skip`.
+export function frameStats(cpu, passes = [], skip = 0) {
+  const c = [], p = [];
+  for (let i = skip; i < cpu.length; i++) {
+    if (cpu[i] == null || !Number.isFinite(cpu[i])) continue;
+    c.push(cpu[i]);
+    if (passes[i] != null && Number.isFinite(passes[i])) p.push(passes[i]);
+  }
+  if (!c.length) return { count: 0, cpuMean: null, cpuP95: null, passesMean: null, passesP95: null };
+  return {
+    count: c.length,
+    cpuMean: round(c.reduce((a, b) => a + b, 0) / c.length, 3),
+    cpuP95: round(quantile(c, 0.95), 3),
+    passesMean: p.length ? round(p.reduce((a, b) => a + b, 0) / p.length, 3) : null,
+    passesP95: p.length ? round(quantile(p, 0.95), 3) : null,
+  };
+}
+
+// Pure statistics, table and summary builder. Entries are { id, title, tw, bw };
+// an engine measurement has ok, error, cpuMean, cpuP95, passesMean, passesP95, errors.
+export function buildReport(entries) {
+  const rows = entries.map(({ id, title, tw, bw }) => {
+    const twOk = !!tw?.ok, bwOk = !!bw?.ok;
+    let ratio = null, usesAllTime = false, note = '';
+    if (!twOk || !bwOk) {
+      const reasons = [];
+      if (!twOk) reasons.push(`TurboWarp failed${tw?.error ? `: ${tw.error}` : ''}`);
+      if (!bwOk) reasons.push(`Bloodwarp failed${bw?.error ? `: ${bw.error}` : ''}`);
+      note = reasons.join('; ');
+    } else if (tw.cpuMean == null || bw.cpuMean == null) {
+      note = 'no frames after skip';
+    } else {
+      usesAllTime = tw.cpuMean > TIME_BOUND_MS && bw.cpuMean > TIME_BOUND_MS;
+      if (usesAllTime) {
+        if (tw.passesMean > 0 && bw.passesMean != null) ratio = bw.passesMean / tw.passesMean;
+        note = `uses all its time; passes/frame ${fmt(tw.passesMean)} -> ${fmt(bw.passesMean)}`;
+      } else if (bw.cpuMean > 0) {
+        ratio = tw.cpuMean / bw.cpuMean;
+      } else {
+        note = 'Bloodwarp mean is zero';
+      }
+    }
+    const errNotes = [];
+    if (twOk && tw.errors?.length) errNotes.push(`TW errors ${tw.errors.length}`);
+    if (bwOk && bw.errors?.length) errNotes.push(`BW errors ${bw.errors.length}`);
+    if (errNotes.length) note = note ? `${note}; ${errNotes.join('; ')}` : errNotes.join('; ');
+    const summary = result => result?.ok
+      ? { cpuMean: result.cpuMean, cpuP95: result.cpuP95, passesMean: result.passesMean, passesP95: result.passesP95, counted: result.counted }
+      : null;
+    return {
+      id: String(id), title: title || '', usesAllTime,
+      ok: twOk && bwOk && ratio != null,
+      tw: summary(tw), bw: summary(bw),
+      ratio, note,
+    };
+  });
+  const ratios = rows.map(row => row.ratio).filter(Number.isFinite);
+  const summary = {
+    total: rows.length,
+    compared: ratios.length,
+    failed: rows.filter(row => !row.ok).length,
+    medianRatio: ratios.length ? round(median(ratios), 3) : null,
+    atLeast2x: ratios.filter(x => x >= 2).length,
+    atLeast5x: ratios.filter(x => x >= 5).length,
+    below1x: ratios.filter(x => x < 1).length,
+  };
+  const lines = [
+    '### Real-clock comparison',
+    '',
+    '| id | title | TurboWarp ms (mean / p95) | Bloodwarp ms (mean / p95) | ratio | note |',
+    '| --- | --- | ---: | ---: | ---: | --- |',
+  ];
+  for (const row of rows) {
+    const twCell = row.tw ? `${fmt(row.tw.cpuMean)} / ${fmt(row.tw.cpuP95)}` : '-';
+    const bwCell = row.bw ? `${fmt(row.bw.cpuMean)} / ${fmt(row.bw.cpuP95)}` : '-';
+    const ratioCell = row.ratio == null ? '-' : `${fmt(row.ratio, 2)}x${row.usesAllTime ? ' (passes)' : ''}`;
+    lines.push(`| ${markdownCell(row.id)} | ${markdownCell(row.title || '-')} | ${twCell} | ${bwCell} | ${ratioCell} | ${markdownCell(row.note)} |`);
+  }
+  lines.push('', 'Ratios are TurboWarp ms / Bloodwarp ms; rows marked uses all its time show Bloodwarp passes / TurboWarp passes instead.', '');
+  lines.push(`**Summary:** median ratio ${fmt(summary.medianRatio, 2)}x over ${summary.compared} compared projects; at least 2x: ${summary.atLeast2x}; at least 5x: ${summary.atLeast5x}; below 1x: ${summary.below1x}; failed: ${summary.failed}.`);
+  return { rows, summary, markdown: lines.join('\n') };
+}
+
+function projectTitle(id) {
+  try {
+    return JSON.parse(readFileSync(`${root}corpus/${id}/meta.json`, 'utf8')).title || '';
+  } catch {
+    return '';
+  }
+}
+
+function openWithTimeout(browser, server, engine, id) {
+  let expired = false;
+  const pending = openProject(browser, server, engine, id, { virtual: false, seed: 1 });
+  pending.then(opened => { if (expired) opened.page.close().catch(() => {}); }, () => {});
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      expired = true;
+      reject(new Error(`load timed out after ${LOAD_TIMEOUT_MS} ms`));
+    }, LOAD_TIMEOUT_MS);
+  });
+  return Promise.race([pending, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function measure(browser, server, engine, id, { frames, skip }) {
+  let page;
+  const started = Date.now();
+  try {
+    const opened = await openWithTimeout(browser, server, engine, id);
+    page = opened.page;
+    const raw = await page.evaluate(async ([maxFrames, periodMs, limitMs]) => {
+      const now = () => new Event('x').timeStamp;
+      const realDateNow = Date.now.bind(Date);
+      let dateCalls = 0;
+      Date.now = () => { dateCalls++; return realDateNow(); };
+      try {
+        ref.flag();
+        const start = now();
+        const cpu = [], passes = [];
+        while (cpu.length < maxFrames && now() - start < limitMs) {
+          const t = now();
+          dateCalls = 0;
+          const r = await ref.step(1, { budget: 1e9 });
+          cpu.push(r.cpu?.[0] ?? null);
+          passes.push(dateCalls);
+          const rest = periodMs - (now() - t);
+          if (rest > 0) await new Promise(resolve => setTimeout(resolve, rest));
+        }
+        const errors = Array.isArray(ref.errors) ? ref.errors.slice(0, 20) : [];
+        const threads = ref.vm?.runtime?.threads?.length ?? ref.player?.runtime?.threads?.length ?? null;
+        return { cpu, passes, errors, threads };
+      } finally {
+        Date.now = realDateNow;
+      }
+    }, [frames, PERIOD_MS, LIMIT_MS]);
+    const st = frameStats(raw.cpu, raw.passes, skip);
+    const errors = [...opened.errors, ...raw.errors].filter(Boolean).map(e => String(e).slice(0, 500));
+    const ok = st.count > 0;
+    return {
+      engine, id, ok,
+      error: ok ? null : (raw.cpu.length <= skip ? `no frames after skip (${raw.cpu.length} stepped)` : 'no CPU samples'),
+      errors, stepped: raw.cpu.length, counted: st.count,
+      cpuMean: st.cpuMean, cpuP95: st.cpuP95, passesMean: st.passesMean, passesP95: st.passesP95,
+      threads: raw.threads, wall_ms: Date.now() - started,
+      samples: { cpu: raw.cpu, passes: raw.passes },
+    };
+  } catch (e) {
+    return {
+      engine, id, ok: false,
+      error: String(e?.message ?? e).slice(0, 500),
+      errors: [], stepped: 0, counted: 0,
+      cpuMean: null, cpuP95: null, passesMean: null, passesP95: null,
+      wall_ms: Date.now() - started,
+    };
+  } finally {
+    if (page) await page.close().catch(() => {});
+  }
+}
+
+async function main() {
+  const { opt, pos } = parseArgs();
+  const frames = +(opt.frames ?? 75), skip = +(opt.skip ?? 30);
+  if (!Number.isInteger(frames) || frames < 1) throw new Error('--frames must be a positive integer');
+  if (!Number.isInteger(skip) || skip < 0) throw new Error('--skip must be a non-negative integer');
+  const ids = pos.length ? pos : opt.group ? corpus[opt.group] : allIds;
+  if (!ids?.length) throw new Error('no projects selected');
+  const server = await serve();
+  let browser;
+  try {
+    browser = await launch();
+    const entries = [];
+    for (const id of ids) {
+      const title = projectTitle(id);
+      const tw = await measure(browser, server, 'tw', id, { frames, skip });
+      const bw = await measure(browser, server, 'bw', id, { frames, skip });
+      entries.push({ id, title, tw, bw });
+      console.error(`${id} tw ${tw.ok ? `${fmt(tw.cpuMean)}ms` : `FAILED ${tw.error}`} bw ${bw.ok ? `${fmt(bw.cpuMean)}ms` : `FAILED ${bw.error}`}`);
+    }
+    const report = buildReport(entries);
+    const outFile = opt.out ?? `out/real/${ids.length === 1 ? ids[0] : 'all'}.json`;
+    writeJson(outFile, {
+      options: { frames, skip, seed: 1, virtual: false, loadTimeoutMs: LOAD_TIMEOUT_MS, limitMs: LIMIT_MS, periodMs: PERIOD_MS, passesThresholdMs: TIME_BOUND_MS },
+      summary: report.summary,
+      rows: report.rows,
+      projects: Object.fromEntries(entries.map(entry => [entry.id, entry])),
+    });
+    console.log(report.markdown);
+    console.log(`wrote ${outFile}`);
+    if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, report.markdown + '\n');
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    server.close();
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
