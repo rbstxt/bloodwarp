@@ -10,6 +10,14 @@ const loaders = { name: 'webpack-loaders', setup (b) {
   b.onResolve({ filter: /^scratch-(vm|render|audio|parser|render-fonts)$/ }, a => ({ path: alias[a.path] }));
   // IDの生成がMath.randomを食うと、作品側の乱数列がずれて比較できなくなる。別の乱数にする。
   b.onLoad({ filter: /scratch-vm\/src\/util\/uid\.js$/ }, a => ({ contents: 'let uidSeed = 7;\n' + readFileSync(a.path, 'utf8').replace('Math.random()', '((uidSeed = uidSeed * 16807 % 2147483647) / 2147483647)'), loader: 'js' }));
+  // 「ランダムな場所へ行く」の途中、TWは使わない行き先を毎フレーム引き直す。動きは同じなのに乱数列だけずれるので、始めの1回だけにする。
+  b.onLoad({ filter: /scratch-vm\/src\/blocks\/scratch3_motion\.js$/ }, a => ({ contents: readFileSync(a.path, 'utf8').replace(/(glideTo \(args, util\) \{\s*const targetXY = )/, '$1util.stackFrame.timer ? [0, 0] : '), loader: 'js' }));
+  // 音の終わりは本物の音声装置の時刻で届く。仮想の時計で動かす間は、長さから決めた時刻に page.js が知らせる。
+  b.onLoad({ filter: /scratch-audio\/src\/SoundPlayer\.js$/ }, a => ({ contents: readFileSync(a.path, 'utf8')
+    .replace('if (event.type === ON_ENDED)', 'if (event.type === ON_ENDED && !window.ref.t)')
+    .replace('this.startingUntil > this.audioEngine.currentTime', 'this.startingUntil > (window.ref.t ? performance.now() / 1000 : this.audioEngine.currentTime)')
+    .replace('this.startingUntil = currentTime + DECAY_DURATION', 'this.startingUntil = (window.ref.t ? performance.now() / 1000 : currentTime) + DECAY_DURATION')
+    .replace('this.outputNode.start();', '$&\n        if (window.ref.t) window.ref.sounds.push({ player: this, node: this.outputNode, end: performance.now() + (this.buffer.duration * 1000 / this.playbackRate) });'), loader: 'js' }));
   // 文字の表をファイルから読む書き方なので、中身を埋め込む
   const trie = a => readFileSync(dirname(a.path) + '/classes.trie').toString('base64');
   b.onLoad({ filter: /linebreak\/src\/linebreaker\.js$/ }, a => ({ contents: readFileSync(a.path, 'utf8').replace("fs.readFileSync(__dirname + '/classes.trie', 'base64')", () => `"${trie(a)}"`), loader: 'js' }));

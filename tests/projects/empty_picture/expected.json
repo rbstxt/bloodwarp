@@ -1,0 +1,56 @@
+{
+  "frames": 4,
+  "state": [
+    {
+      "name": "Stage",
+      "clone": false,
+      "x": 0,
+      "y": 0,
+      "vars": [],
+      "lists": []
+    },
+    {
+      "name": "tester",
+      "clone": false,
+      "x": -240,
+      "y": -180,
+      "vars": [
+        [
+          "out:x1",
+          0
+        ],
+        [
+          "out:y1",
+          80
+        ],
+        [
+          "out:x2",
+          -100
+        ],
+        [
+          "out:y2",
+          -120
+        ],
+        [
+          "out:x3",
+          240
+        ],
+        [
+          "out:y3",
+          180
+        ],
+        [
+          "out:x4",
+          -240
+        ],
+        [
+          "out:y4",
+          -180
+        ]
+      ],
+      "lists": []
+    }
+  ],
+  "capturedWith": "TurboWarp pinned tools/ref",
+  "seed": 1234567
+}

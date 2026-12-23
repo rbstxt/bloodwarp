@@ -4,6 +4,7 @@ const ScratchStorage = SS.ScratchStorage ?? SS.default?.ScratchStorage ?? SS.def
 // 計測台。フレームは自前で1つずつ進め、CPU時間とGPU完了までの時間を別々に取る。
 const realNow = performance.now.bind(performance), realDate = Date.now.bind(Date);
 window.ref = {
+  sounds: [],
   async load (id, { virtual = false, seed = 1 } = {}) {
     if (virtual) { 
       let s = seed, calls = 0; this.reseed = () => { s = seed; };
@@ -25,10 +26,17 @@ window.ref = {
   // n フレーム進める。フレームの間にPromiseの続きを走らせる（ブロックの待ちが解けるように）。gpu=true なら毎フレームreadPixelsで完了を待つ
   async step (n, { gpu = false, budget = 20000 } = {}) {
     const rt = this.vm.runtime, gl = this.render.gl, px = new Uint8Array(4), cpu = [], total = [], start = realNow();
-    for (let i = 0; i < n; i++) { if (this.t) this.t = Math.floor(this.t / 1000 * 29.7 + 1.0001) * 1000 / 29.7; const a = realNow(); rt._step(); const b = realNow(); cpu.push(b - a); if (gpu) { gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); total.push(realNow() - a); } if (b - start > budget) break; await null; }
+    for (let i = 0; i < n; i++) { if (this.t) this.t = Math.floor(this.t / 1000 * 29.7 + 1.0001) * 1000 / 29.7; if (this.sounds.length) await this.endSounds(); const a = realNow(); rt._step(); const b = realNow(); cpu.push(b - a); if (gpu) { gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); total.push(realNow() - a); } if (b - start > budget) break; await null; }
     return { cpu, total, threads: rt.threads.length };
+  },
+  async endSounds () {
+    const over = this.sounds.filter(s => s.end <= this.t); if (!over.length) return;
+    this.sounds = this.sounds.filter(s => s.end > this.t);
+    for (const { player, node } of over) if (player.outputNode === node && player.isPlaying) player.onEnded();
+    for (let i = 0; i < 8; i++) await null;
   },
   key (key, isDown) { this.vm.postIOData('keyboard', { key, isDown }); }, mouse (x, y, isDown) { this.vm.postIOData('mouse', { x, y, isDown, canvasWidth: 480, canvasHeight: 360 }); },
   shot () { this.render.dirty = true; this.render.draw(); return this.render.canvas.toDataURL('image/png'); },
-  state () { return this.vm.runtime.targets.map(t => ({ name: t.getName(), clone: !t.isOriginal, x: t.x, y: t.y, vars: Object.values(t.variables).filter(v => v.type === '').map(v => [v.name, v.value]), lists: Object.values(t.variables).filter(v => v.type === 'list').map(v => [v.name, v.value.length]) })); }
+  digest (items) { let h = 0; for (const c of items.map(String).join('\n')) h = (h * 31 + c.charCodeAt(0)) | 0; return h; },
+  state (looks = false) { return this.vm.runtime.targets.map(t => ({ name: t.getName(), clone: !t.isOriginal, x: t.x, y: t.y, ...(looks && { direction: t.direction, size: t.size, costume: t.currentCostume, visible: t.visible, effects: ['color', 'fisheye', 'whirl', 'pixelate', 'mosaic', 'brightness', 'ghost'].map(k => t.effects[k]) }), vars: Object.values(t.variables).filter(v => v.type === '').map(v => [v.name, v.value]), lists: Object.values(t.variables).filter(v => v.type === 'list').map(v => [v.name, v.value.length, ...(looks ? [this.digest(v.value.slice(0, 2000))] : [])]) })); }
 };

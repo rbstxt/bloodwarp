@@ -42,7 +42,7 @@ async function runCase(name) {
     page = opened;
     await page.evaluate(() => ref.flag());
     const stepped = await page.evaluate(([n]) => ref.step(n, { gpu: false, budget: 20000 }), [frames]);
-    const state = await page.evaluate(() => ref.state());
+    const state = await page.evaluate(looks => ref.state(looks), !!meta.looks);
     const errors = [...pageErrors, ...await page.evaluate(() => ref.errors ?? [])];
     return { name, frames, stepped: stepped.cpu.length, state, encodedState: encode(state.map(t => ({ ...t, vars: t.vars.filter(([name]) => !ignored(name)) }))), errors, info };
   } catch (e) { return { name, errors: [String(e).slice(0, 800)], encodedState: null, state: null, frames, stepped: 0 }; }

@@ -22,6 +22,8 @@ functionSpecialArguments();
 functionCloneLimit();
 functionStopVariants();
 functionStopAll();
+functionEmptyPicture();
+functionEffectLimits();
 function functionProceduresControl() {
   const b = new ProjectBuilder('procedures_control');
   const rec = (name, value) => b.setVar(name, value);
@@ -375,4 +377,23 @@ function functionListOps() {
   rec('out:huge:len', b.listLenExpr('huge'));
   b.flag(out);
   finish('lists_odd_indexes', b, { frames: 5 });
+}
+
+// A drawing without an area has no center either, so the edge of the stage stops it at the usual place.
+function functionEmptyPicture() {
+  const b = new ProjectBuilder('empty_picture');
+  const dot = b.json; b.json = function () { const p = dot.call(this), c = p.targets[1].costumes[1]; c.rotationCenterX = 240; c.rotationCenterY = 180; return p; };
+  const go = (n, x, y) => [b.stmt('motion_gotoxy', { X: num(x), Y: num(y) }), b.setVar(`out:x${n}`, b.expr('motion_xposition')), b.setVar(`out:y${n}`, b.expr('motion_yposition'))];
+  b.flag([b.stmt('looks_switchcostumeto', { COSTUME: costumeMenu(b, 'dot') }), ...go(1, 0, 80), ...go(2, -100, -120), ...go(3, 900, 900), ...go(4, -900, -900)]);
+  finish('empty_picture', b, { frames: 4 });
+  writeFileSync(root + 'empty_picture/assets/cccccccccccccccccccccccccccccccc.svg', '<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" viewBox="0 0 0 0"></svg>');
+}
+
+// Ghost and brightness stop at their ends, so what goes over is not there to come back from.
+function functionEffectLimits() {
+  const b = new ProjectBuilder('effect_limits');
+  const change = (effect, n) => b.stmt('looks_changeeffectby', { CHANGE: num(n) }, { EFFECT: [effect, null] });
+  const set = (effect, n) => b.stmt('looks_seteffectto', { VALUE: num(n) }, { EFFECT: [effect, null] });
+  b.flag([change('GHOST', -50), change('GHOST', 30), set('BRIGHTNESS', 300), change('BRIGHTNESS', -50), change('COLOR', 500), change('FISHEYE', -500), set('WHIRL', 900), set('PIXELATE', -300), change('MOSAIC', 300)]);
+  finish('effect_limits', b, { frames: 3, looks: true });
 }

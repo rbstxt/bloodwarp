@@ -307,6 +307,12 @@ fn expr(mut c: C, b: u64, keep: bool) -> u64 {
         let z = num(mut c, 0.0)
         return ext(mut c, 32, z, z)
     }
+    if q == 't' && eqs(c, o, "translate_getTranslate") {
+        // 翻訳の答えは待てないので、通信できない時のScratchと同じく元の文のまま
+        let x = exk(mut c, b, "WORDS")
+        unsupported(mut c, b)
+        return ext(mut c, 37, x, x)
+    }
     if q == 't' && eqs(c, o, "translate_getViewerLanguage") {
         let z = num(mut c, 0.0)
         return ext(mut c, 33, z, z)

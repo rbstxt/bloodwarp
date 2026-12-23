@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       ids: { description: "Project IDs separated by spaces (empty: all in tools/corpus/projects.json)", default: "" }
-      mode: { description: "What to run", type: choice, options: [compare, bench, real], default: compare }
+      mode: { description: "What to run", type: choice, options: [compare, explore, bench, real], default: compare }
       frames: { description: "Frames to compare, such as 10,60 (empty: from scenarios.json)", default: "" }
 permissions: { contents: read, actions: read }
 
@@ -44,6 +44,11 @@ jobs:
         if: inputs.mode == 'compare'
         env: { FRAMES: "${{ inputs.frames }}" }
         run: node tools/conform/compare.mjs ${FRAMES:+--frames "$FRAMES"} ${{ matrix.id }} | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - name: Play with keys and clicks beside TurboWarp
+        if: inputs.mode == 'explore'
+        env: { FRAMES: "${{ inputs.frames }}" }
+        run: node tools/conform/explore.mjs ${FRAMES:+--frames "$FRAMES"} ${{ matrix.id }} | tee -a "$GITHUB_STEP_SUMMARY"
         shell: bash
       - name: Measure against TurboWarp
         if: inputs.mode == 'bench'

@@ -2991,14 +2991,19 @@ pub fn rt_costume_index(t32: u32, index: f64) {
     }
 }
 
+// Ghost stops at 0 and 100 and brightness at -100 and 100. The other effects go on forever.
+@overflow(wrap)
+priv fn effect_store(t: u64, effect: u32, value: f64) needs { std.Unsafe, Heap } {
+    let v: f64 = if effect < 5u32 { value } else { std.num.min(100.0, std.num.max(if effect == 5u32 { -100.0 } else { 0.0 }, value)) }
+    wrf64(t + 40u64 + effect.to_u64() * 8u64, v)
+    mark_dirty(t)
+}
+
 @overflow(wrap)
 @export("rt_effect_set")
 pub fn rt_effect_set(t32: u32, effect: u32, value: f64) {
     provide { std.Unsafe, Heap } {
-        if t32 != 0u32 && effect < 7u32 {
-            wrf64(t32.to_u64() + 40u64 + effect.to_u64() * 8u64, value)
-            mark_dirty(t32.to_u64())
-        }
+        if t32 != 0u32 && effect < 7u32 { effect_store(t32.to_u64(), effect, value) }
     }
 }
 
@@ -3007,9 +3012,7 @@ pub fn rt_effect_set(t32: u32, effect: u32, value: f64) {
 pub fn rt_effect_change(t32: u32, effect: u32, value: f64) {
     provide { std.Unsafe, Heap } {
         if t32 != 0u32 && effect < 7u32 {
-            let a: u64 = t32.to_u64() + 40u64 + effect.to_u64() * 8u64
-            wrf64(a, rdf64(a) + value)
-            mark_dirty(t32.to_u64())
+            effect_store(t32.to_u64(), effect, rdf64(t32.to_u64() + 40u64 + effect.to_u64() * 8u64) + value)
         }
     }
 }

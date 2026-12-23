@@ -72,6 +72,7 @@ export class Extensions {
             this.glideTo = runtime.placeOf(String(V.bitsToJS(a)));
             return this.glideTo ? b : V.jsToBits(0);
         case 35: return V.jsToBits(this.glideTo ? this.glideTo[0] : target.x);
+        case 37: return a;
         case 36: return V.jsToBits(this.glideTo ? this.glideTo[1] : target.y);
         }
         return V.jsToBits(0);

@@ -3,6 +3,13 @@ import HostAudio from './audio.js';
 import Monitors from './monitors.js';
 import Interpolator from './interpolate.js';
 import createFallbackRenderer from './fallback-renderer.js';
+import {TargetOffset} from './targets.js';
+
+const digest = items => {
+    let hash = 0;
+    for (const c of items.map(String).join('\n')) hash = ((hash * 31) + c.charCodeAt(0)) | 0;
+    return hash;
+};
 
 const SUPERSEDED = 'superseded';
 const realNow = performance.now.bind(performance);
@@ -497,14 +504,18 @@ function installReferenceAPI (player) {
             player.runtime.drawFrame();
             return player.runtime.renderer.screenshot();
         },
-        state () {
+        state (looks = false) {
             return player.runtime.targets.map(t => ({
                 name: t.name,
                 clone: !t.isOriginal,
                 x: t.x,
                 y: t.y,
+                ...(looks && {
+                    direction: t.direction, size: t.size, costume: t.costumeIndex, visible: t.visible,
+                    effects: [0, 1, 2, 3, 4, 5, 6].map(i => t.f64(TargetOffset.effects + (i * 8)))
+                }),
                 vars: (t.info.variables || []).map(v => [v.name, t.readVariable(v)]),
-                lists: (t.info.lists || []).map(v => [v.name, t.readListItems(v).length])
+                lists: (t.info.lists || []).map(v => [v.name, t.listLength(v), ...(looks ? [digest(t.readListItems(v, 0, 2000))] : [])])
             }));
         }
     };

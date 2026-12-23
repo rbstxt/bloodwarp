@@ -68,7 +68,7 @@ export async function runFrames(page, count, scenario, { gpu = true, startFrame 
   for (let f = startFrame; f < startFrame + count; f++) {
     const r = await stepOne(page, f, scenario, gpu); frames.push(r);
     if (shotsAt.includes(f)) shots[f] = await page.evaluate(() => ref.shot());
-    if (statesAt.includes(f)) states[f] = await page.evaluate(() => ref.state());
+    if (statesAt.includes(f)) states[f] = await page.evaluate(() => ref.state(true));
     if (!r.frames) break;
   }
   return { frames, shots, states };
@@ -90,13 +90,13 @@ export async function runFramesFast(page, count, scenario, { gpu = true, startFr
     for (let i = 0; i < r.cpu.length; i++) frames.push({ frame: frame + i, cpu: r.cpu[i] ?? null, total: r.total[i] ?? null, threads: r.threads, frames: 1 });
     frame += r.cpu.length;
     for (const f of shotsAt) if (f < frame && shots[f] == null) shots[f] = await page.evaluate(() => ref.shot());
-    for (const f of statesAt) if (f < frame && states[f] == null) states[f] = await page.evaluate(() => ref.state());
+    for (const f of statesAt) if (f < frame && states[f] == null) states[f] = await page.evaluate(() => ref.state(true));
     if (!r.cpu.length) break;
   }
   return { frames, shots, states };
 }
 
-export async function getState(page) { return page.evaluate(() => ref.state()); }
+export async function getState(page) { return page.evaluate(() => ref.state(true)); }
 export async function getErrors(page) { return page.evaluate(() => ref.errors ?? []); }
 export function median(a) { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); return s[s.length >> 1]; }
 export function quantile(a, q) { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(s.length * q))]; }

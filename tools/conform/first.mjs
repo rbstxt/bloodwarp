@@ -5,7 +5,7 @@ const [id, from, to] = process.argv.slice(2);
 const s = await serve(), br = await launch(), pages = [];
 try {
   for (const e of ['tw', 'bw']) { const { page } = await openProject(br, s, e, id, { virtual: true, seed: 1 }); pages.push(page); }
-  const step = async n => { const r = []; for (const p of pages) r.push(await p.evaluate(async n => { await ref.step(n, { gpu: false, budget: 30000 }); return ref.state().map(t => ({ name: t.name + (t.clone ? '*' : ''), x: t.x, y: t.y, ...Object.fromEntries(t.vars.map(v => ['$' + v[0], v[1]])), ...Object.fromEntries(t.lists.map(l => ['#' + l[0], l[1]])) })); }, n)); return r; };
+  const step = async n => { const r = []; for (const p of pages) r.push(await p.evaluate(async n => { await ref.step(n, { gpu: false, budget: 30000 }); return ref.state(true).map(t => ({ name: t.name + (t.clone ? '*' : ''), x: t.x, y: t.y, direction: t.direction, size: t.size, costume: t.costume, visible: t.visible, effects: t.effects.join(), ...Object.fromEntries(t.vars.map(v => ['$' + v[0], v[1]])), ...Object.fromEntries(t.lists.map(l => ['#' + l[0], l[1]])) })); }, n)); return r; };
   await Promise.all(pages.map(p => p.evaluate(() => ref.flag())));
   if (+from > 1) await step(+from - 1);
   let f = +from;

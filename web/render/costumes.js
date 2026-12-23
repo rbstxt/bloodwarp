@@ -331,12 +331,14 @@ export class CostumeStore {
         for (let testScale = 2; maxDimension * testScale <= this.maxTextureDimension; testScale *= 2) {
             maxTextureScale = testScale;
         }
+        // scratch-render never gets as far as the center of a picture without an area, and the fence uses it.
+        const empty = width === 0 || height === 0;
         const costume = {
             type: 'svg',
             width,
             height,
-            centerX: Math.fround((typeof cx === 'number' ? cx : width / 2) - x),
-            centerY: Math.fround((typeof cy === 'number' ? cy : height / 2) - y),
+            centerX: empty ? 0 : Math.fround((typeof cx === 'number' ? cx : width / 2) - x),
+            centerY: empty ? 0 : Math.fround((typeof cy === 'number' ? cy : height / 2) - y),
             pixelWidth: width,
             pixelHeight: height,
             source: new Image(),
