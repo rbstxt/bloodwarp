@@ -514,6 +514,7 @@ function installReferenceAPI (player) {
 }
 
 if (typeof document !== 'undefined') {
+    try { sessionStorage.removeItem('reloads'); } catch (_) { /* It is only there after a failed load; see boot.js. */ }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', setupPage);
     else setupPage();
 }

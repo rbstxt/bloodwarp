@@ -62,7 +62,8 @@ async function request (url, use, options) {
             const response = await fetch(url, {...options, signal: control.signal});
             heard();
             if (!response.ok) {
-                answered = true;
+                // Right after a release, parts of the program may take some seconds to show up.
+                answered = !(response.status === 404 && url.startsWith('/app/'));
                 const reason = (response.headers.get('content-type') || '').startsWith('text/plain') ? await response.text() : '';
                 throw new Error(reason || `${url}: HTTP ${response.status}`);
             }
@@ -70,7 +71,7 @@ async function request (url, use, options) {
         } catch (error) {
             // An answer such as "not found" stays the same however often one asks.
             if (answered || left <= 1) throw error;
-            if (!control.signal.aborted) await new Promise(resolve => setTimeout(resolve, 300));
+            if (!control.signal.aborted) await new Promise(resolve => setTimeout(resolve, 500 * (TRIES + 1 - left)));
         } finally {
             open.delete(control);
         }
