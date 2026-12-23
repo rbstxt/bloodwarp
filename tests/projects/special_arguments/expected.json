@@ -1,0 +1,40 @@
+{
+  "frames": 4,
+  "state": [
+    {
+      "name": "Stage",
+      "clone": false,
+      "x": 0,
+      "y": 0,
+      "vars": [],
+      "lists": []
+    },
+    {
+      "name": "tester",
+      "clone": false,
+      "x": 0,
+      "y": 0,
+      "vars": [
+        [
+          "out:is_compiled",
+          true
+        ],
+        [
+          "out:is_turbowarp",
+          true
+        ],
+        [
+          "out:missing_boolean",
+          0
+        ],
+        [
+          "out:missing_string",
+          0
+        ]
+      ],
+      "lists": []
+    }
+  ],
+  "capturedWith": "TurboWarp pinned tools/ref",
+  "seed": 1234567
+}

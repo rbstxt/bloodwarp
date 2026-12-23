@@ -1,0 +1,257 @@
+/// ホストに渡すinfo JSON。番地は10桁ぶんの空白つきで書き、後で足す。
+namespace bwc
+
+fn C.w(mut c: C, s: str) { c.info.push_str(s) }
+fn C.raw(mut c: C, r: R) { for i in r.s..r.e { c.info.push(c.src[i]) } }
+fn C.n(mut c: C, v: u64) { c.info.push_u64(v) }
+
+fn C.ptr(mut c: C, v: u64) {
+    c.inforel.push(c.info.len())
+    pad(mut c.info, v)
+}
+
+pub fn pad(mut o: Vec<u8>, v: u64) {
+    let d: Vec<u8> = []
+    d.push_u64(v)
+    for _ in 0..(10 - d.len()) { o.push(' ') }
+    o.append_copy(d)
+}
+
+/// JSONの項目をそのまま写す(文字列は引用符つき)。無ければd
+fn C.field_(mut c: C, o: u64, k: str, d: str) {
+    let n = c.get(o, k)
+    if n == 0 || c.js[n].k == 0 {
+        c.w(d)
+        return
+    }
+    if c.js[n].k == 4 { c.w("\"") }
+    c.raw(c.r(n))
+    if c.js[n].k == 4 { c.w("\"") }
+}
+
+/// srcのfrom以降でkを探し、その直後の位置。無ければNONE
+fn seek(c: C, r: R, k: str) -> u64 {
+    if r.e < r.s + k.len() { return NONE }
+    for i in r.s..(r.e - k.len() + 1) { if eqs(c, R { s: i, e: i + k.len() }, k) { return i + k.len() } }
+    NONE
+}
+
+/// 設定の値を写す。Infinityは大きな数にする
+fn C.opt(mut c: C, r: R, k: str, d: str) {
+    let at = seek(c, r, k)
+    if at == NONE {
+        c.w(d)
+        return
+    }
+    let i = at
+    while c.src[i] == ' ' || c.src[i] == ':' || c.src[i] == '"' { i += 1 }
+    let e = i
+    while e < r.e && c.src[e] != ',' && c.src[e] != '}' && c.src[e] > ' ' { e += 1 }
+    let v = R { s: i, e: e }
+    if eqs(c, v, "Infinity") { c.w("1000000000") } else { c.raw(v) }
+}
+
+fn config(mut c: C) {
+    let r = R { s: 0, e: 0 }
+    let cs = c.get(c.ts[0].j, "comments")
+    if cs != 0 {
+        let i = cs + 1
+        while i < c.js[cs].nx {
+            let n = c.get(i + 1, "text")
+            if n != 0 && seek(c, c.r(n), "_twconfig_") != NONE {
+                r = text(mut c, c.r(n))
+                let a = seek(c, r, "{")
+                let b = seek(c, r, "_twconfig_")
+                if a != NONE { r = R { s: a - 1, e: b } }
+            }
+            i = c.js[i + 1].nx
+        }
+    }
+    c.w("\"config\":{\"framerate\":")
+    c.opt(r, "\"framerate\"", "30")
+    c.w(",\"turbo\":")
+    c.opt(r, "\"turbo\"", "false")
+    c.w(",\"hq\":")
+    c.opt(r, "\"hq\"", "false")
+    c.w(",\"interpolation\":")
+    c.opt(r, "\"interpolation\"", "false")
+    c.w(",\"maxClones\":")
+    c.opt(r, "\"maxClones\"", "300")
+    c.w(",\"fencing\":")
+    c.opt(r, "\"fencing\"", "true")
+    c.w(",\"miscLimits\":")
+    c.opt(r, "\"miscLimits\"", "true")
+    c.w(",\"width\":")
+    c.opt(r, "\"width\"", "480")
+    c.w(",\"height\":")
+    c.opt(r, "\"height\"", "360")
+    c.w("}")
+}
+
+fn media(mut c: C, o: u64, k: str, sound: bool) {
+    c.w("[")
+    let a = c.get(o, k)
+    let i = a + 1
+    while a != 0 && i < c.js[a].nx {
+        if i > a + 1 { c.w(",") }
+        c.w("{\"name\":")
+        c.field_(i, "name", "\"\"")
+        c.w(",\"md5ext\":\"")
+        if c.get(i, "md5ext") != 0 { c.raw(c.r(c.get(i, "md5ext"))) } else {
+            c.raw(c.r(c.get(i, "assetId")))
+            c.w(".")
+            c.raw(c.r(c.get(i, "dataFormat")))
+        }
+        c.w("\",\"dataFormat\":")
+        c.field_(i, "dataFormat", "\"\"")
+        if sound {
+            c.w(",\"rate\":")
+            c.field_(i, "rate", "0")
+            c.w(",\"sampleCount\":")
+            c.field_(i, "sampleCount", "0")
+        } else {
+            c.w(",\"cx\":")
+            c.field_(i, "rotationCenterX", "0")
+            c.w(",\"cy\":")
+            c.field_(i, "rotationCenterY", "0")
+            c.w(",\"res\":")
+            c.field_(i, "bitmapResolution", "1")
+        }
+        c.w("}")
+        i = c.js[i].nx
+    }
+    c.w("]")
+}
+
+fn vars(mut c: C, t: u64, list: bool) {
+    c.w("[")
+    let first = true
+    for i in 0..c.vs.len() {
+        let v = c.vs[i]
+        if v.t != t || v.list != list || v.nogen { continue }
+        if !first { c.w(",") }
+        first = false
+        c.w("{\"id\":\"")
+        c.raw(v.id)
+        c.w("\",\"name\":")
+        quote(mut c, v.name)
+        c.w(",\"addr\":")
+        c.ptr(c.ts[t].vars + v.off)
+        c.w("}")
+    }
+    c.w("]")
+}
+
+/// 展開済みの文字列をJSONの文字列に戻す
+fn quote(mut c: C, r: R) {
+    c.w("\"")
+    for i in r.s..r.e {
+        let x = c.src[i]
+        if x == '"' || x == '\\' { c.info.push('\\') }
+        if x < 32 {
+            c.w("\\u00")
+            c.info.push(if x >= 16 { '1' } else { '0' })
+            let d = x & 15
+            c.info.push(if d < 10 { '0' + d } else { 'a' + d - 10 })
+        } else {
+            c.info.push(x)
+        }
+    }
+    c.w("\"")
+}
+
+pub fn write_info(mut c: C) {
+    c.w("{")
+    config(mut c)
+    c.w(",\"targets\":[")
+    for t in 0..c.ts.len() {
+        let g = c.ts[t]
+        if t > 0 { c.w(",") }
+        c.w("{\"name\":")
+        c.field_(g.j, "name", "\"\"")
+        c.w(if t == 0 { ",\"isStage\":true,\"ptr\":" } else { ",\"isStage\":false,\"ptr\":" })
+        c.ptr(g.at)
+        c.w(",\"vars\":")
+        c.ptr(g.vars)
+        c.w(",\"varsSize\":")
+        c.n(g.size)
+        c.w(",\"layerOrder\":")
+        c.field_(g.j, "layerOrder", "0")
+        c.w(",\"currentCostume\":")
+        c.field_(g.j, "currentCostume", "0")
+        c.w(",\"costumes\":")
+        media(mut c, g.j, "costumes", false)
+        c.w(",\"costumeBase\":")
+        c.n(g.cbase)
+        c.w(",\"sounds\":")
+        media(mut c, g.j, "sounds", true)
+        c.w(",\"variables\":")
+        vars(mut c, t, false)
+        c.w(",\"lists\":")
+        vars(mut c, t, true)
+        c.w(",\"volume\":")
+        c.field_(g.j, "volume", "100")
+        c.w(",\"tempo\":")
+        c.field_(g.j, "tempo", "60")
+        c.w("}")
+    }
+    c.w("],\"scripts\":[")
+    let hats: Vec<str> = ["flag", "key", "broadcast", "clone", "click", "backdrop", "greater"]
+    for i in 0..c.scripts.len() {
+        let s = c.scripts[i]
+        if i > 0 { c.w(",") }
+        c.w("{\"target\":")
+        c.n(s.t)
+        c.w(",\"hat\":\"")
+        c.w(hats[s.hat])
+        c.w("\",\"arg\":\"")
+        c.raw(s.arg)
+        c.w("\",\"func\":")
+        c.n(i)
+        c.w(",\"frame\":")
+        c.n(s.frame)
+        c.w("}")
+    }
+    // 変数・リストのブロック内のリストの位置(複製用)は lists の addr - vars で分かる
+    c.w("],\"edges\":[")
+    let first = true
+    for v in c.vs {
+        if !v.nogen { continue }
+        if !first { c.w(",") }
+        first = false
+        c.ptr(c.ts[v.t].vars + v.off)
+    }
+    c.w("],\"unsupported\":[")
+    for i in 0..c.unsup.len() {
+        if i > 0 { c.w(",") }
+        c.w("\"")
+        c.raw(c.unsup[i])
+        c.w("\"")
+    }
+    c.w("],\"monitors\":[")
+    let ms = c.get(0, "monitors")
+    let i = ms + 1
+    while ms != 0 && i < c.js[ms].nx {
+        if i > ms + 1 { c.w(",") }
+        c.w("{")
+        let k = i + 1
+        let some = false
+        while k < c.js[i].nx {
+            if !eqs(c, c.r(k), "value") {
+                if some { c.w(",") }
+                some = true
+                c.w("\"")
+                c.raw(c.r(k))
+                c.w("\":")
+                let q = c.js[k + 1].k == 4
+                if q { c.w("\"") }
+                c.raw(c.r(k + 1))
+                if q { c.w("\"") }
+            }
+            k = c.js[k + 1].nx
+        }
+        c.w("}")
+        i = c.js[i].nx
+    }
+    c.w("]}")
+}

@@ -1,0 +1,1034 @@
+/// 式のコード生成。
+///
+/// 値はNaN-boxingなので、数値でない値はf64として見ると必ずNaNになる。そこで
+///   nf: 変換も検査もせずf64のまま計算する速い経路。やり直しが要るときは結果がNaNになる
+///   ns: TurboWarpと同じく1段ごとに変換する厳密な経路
+/// の2つを作り、式の根で1回だけNaNを調べて選ぶ。
+namespace bwc
+
+const FNAN: f64 = std.f64.NAN
+
+/// 変数の番地を積み、メモリ命令に付けるオフセットを返す
+pub fn vaddr(mut c: C, v: u64) -> u64 {
+    let x = c.vs[v]
+    if x.t == c.t && c.ts[x.t].clonable {
+        c.get_(c.vl)
+        return x.off
+    }
+    c.addr(c.ts[x.t].vars + x.off)
+    0
+}
+
+/// リストのヘッダの番地そのもの
+pub fn laddr(mut c: C, v: u64) {
+    let off = vaddr(mut c, v)
+    if off > 0 {
+        c.i32(off.to_i64())
+        c.b(0x6A)
+    }
+}
+
+fn io(mut c: C) {
+    c.b(0x23)
+    c.b(0)
+}
+
+fn small(m: u64) -> bool { (m & 60) == 0 }
+pub fn is_leaf(o: Op) -> bool { o is .Var | .Arg | .Tmp }
+fn is_arith(o: Op) -> bool { o is .Add | .Sub | .Mul | .Div | .Mod | .Round | .Abs | .Floor | .Ceil | .Sqrt | .Sin | .Cos | .Tan | .Asin | .Acos | .Atan | .Ln | .Log | .Exp | .Pow10 }
+fn is_binary(o: Op) -> bool { o is .Add | .Sub | .Mul | .Div | .Mod }
+fn is_bool(o: Op) -> bool { o is .Lt | .Gt | .Eq | .And | .Or | .Not | .True | .Has | .Contains | .MouseDown | .Key | .Touching | .TouchColor | .ColorTouch | .Online }
+
+/// 葉をf64のビットとして積む
+fn leaf_f(mut c: C, i: u64) {
+    let n = c.ns[i]
+    if n.op == Op.Tmp {
+        c.get_(n.a)
+        if n.b == 1 { c.b(0xBF) }
+        return
+    }
+    if n.op == Op.Arg {
+        let k = n.a - c.ps[c.p].a0
+        if c.sm {
+            c.get_(1)
+            c.mem(F64LD, 16 + k * 8)
+        } else {
+            c.get_(1 + k)
+        }
+        return
+    }
+    read(mut c, n.a)
+}
+
+fn leaf_v(mut c: C, i: u64) {
+    let n = c.ns[i]
+    if n.op == Op.Tmp {
+        c.get_(n.a)
+        if n.b == 0 { c.b(0xBD) }
+        return
+    }
+    if n.op == Op.Arg {
+        let k = n.a - c.ps[c.p].a0
+        if c.sm {
+            c.get_(1)
+            c.mem(I64LD, 16 + k * 8)
+        } else {
+            c.get_(1 + k)
+            c.b(0xBD)
+        }
+        return
+    }
+    read(mut c, n.a)
+    c.b(0xBD)
+}
+
+/// 積まれたf64がNaNなら0にする
+fn chk(mut c: C) {
+    let t = local(mut c, TD)
+    c.tee_(t)
+    c.f64(0.0)
+    c.get_(t)
+    c.get_(t)
+    c.b(0x61)
+    c.b(0x1B)
+    free(mut c, TD, t)
+}
+
+/// 積まれた値(f64)に演算をかける
+fn oper(mut c: C, o: Op) {
+    match o {
+        .Add => c.b(0xA0),
+        .Sub => c.b(0xA1),
+        .Mul => c.b(0xA2),
+        .Div => c.b(0xA3),
+        .Mod => c.call_(FMOD),
+        .Abs => c.b(0x99),
+        .Ceil => c.b(0x9B),
+        .Floor => c.b(0x9C),
+        .Sqrt => c.b(0x9F),
+        .Sin => turn(mut c, H_SIN),
+        .Cos => turn(mut c, H_COS),
+        .Tan => c.call_(H_TAN),
+        .Asin => degrees(mut c, H_ASIN),
+        .Acos => degrees(mut c, H_ACOS),
+        .Atan => degrees(mut c, H_ATAN),
+        .Ln => c.call_(H_LN),
+        .Log => {
+            c.call_(H_LN)
+            c.f64(2.302585092994046)
+            c.b(0xA3)
+        }
+        .Exp => c.call_(H_EXP),
+        .Pow10 => {
+            let x = local(mut c, TD)
+            c.set_(x)
+            c.f64(10.0)
+            c.get_(x)
+            c.call_(H_POW)
+            free(mut c, TD, x)
+        }
+        _ => round(mut c)
+    }
+}
+
+/// 数学関数はブラウザのMath.*そのもの。V8は取り込みを見分けて組み込みの呼び出しにするので、TurboWarpと値も速さもそろう
+fn turn(mut c: C, f: u64) {
+    c.f64(3.141592653589793)
+    c.b(0xA2)
+    c.f64(180.0)
+    c.b(0xA3)
+    c.call_(f)
+    c.f64(10000000000.0)
+    c.b(0xA2)
+    round(mut c)
+    c.f64(10000000000.0)
+    c.b(0xA3)
+}
+
+fn degrees(mut c: C, f: u64) {
+    c.call_(f)
+    c.f64(180.0)
+    c.b(0xA2)
+    c.f64(3.141592653589793)
+    c.b(0xA3)
+}
+
+/// Math.round: 端数0.5は+∞側、符号付き0も合わせる
+fn round(mut c: C) {
+    let x = local(mut c, TD)
+    let r = local(mut c, TD)
+    c.tee_(x)
+    c.b(0x9C)
+    c.tee_(r)
+    c.f64(1.0)
+    c.b(0xA0)
+    c.get_(r)
+    c.get_(x)
+    c.get_(r)
+    c.b(0xA1)
+    c.f64(0.5)
+    c.b(0x66)
+    c.b(0x1B)
+    c.get_(x)
+    c.b(0xA6)
+    free(mut c, TD, x)
+    free(mut c, TD, r)
+}
+
+/// 添字式を0始まりのi32にして積む。範囲外・数値でないものは必ず長さ以上になる
+pub fn index(mut c: C, i: u64) {
+    let n = c.ns[i]
+    if n.op == Op.Num && n.f >= 1.0 && n.f < 2000000000.0 {
+        c.i32(n.f.to_i64() - 1)
+        return
+    }
+    nf(mut c, i)
+    c.b(0xFC)
+    c.b(2)
+    c.i32(1)
+    c.b(0x6B)
+}
+
+/// リスト要素の番地を積む(tは0始まりの添字を持つi32ローカル)
+fn elem(mut c: C, l: u64, t: u64) {
+    read_data(mut c, l)
+    c.get_(t)
+    c.i32(3)
+    c.b(0x74)
+    c.b(0x6A)
+}
+
+/// 範囲内か: t <u len
+fn inside(mut c: C, l: u64, t: u64) {
+    need_data(mut c, l)
+    c.get_(t)
+    read(mut c, l)
+    c.b(0x49)
+}
+
+/// 速い経路。NaNは「厳密な経路でやり直す」の意味
+pub fn nf(mut c: C, i: u64) {
+    let n = c.ns[i]
+    if is_leaf(n.op) {
+        leaf_f(mut c, i)
+        return
+    }
+    if is_arith(n.op) {
+        nf(mut c, n.a)
+        if is_binary(n.op) { nf(mut c, n.b) }
+        oper(mut c, n.op)
+        return
+    }
+    if n.op == Op.Get {
+        let t = local(mut c, TI)
+        index(mut c, n.b)
+        c.set_(t)
+        inside(mut c, n.a, t)
+        c.b(0x04)
+        c.b(TD)
+        elem(mut c, n.a, t)
+        c.mem(F64LD, 0)
+        c.b(0x05)
+        c.f64(FNAN)
+        c.b(0x0B)
+        free(mut c, TI, t)
+        return
+    }
+    exact(mut c, i)
+}
+
+/// 数字もInfinityもエスケープもない文字列。数値にすると必ず0(空文字も)
+fn zero_text(c: C, r: R) -> bool {
+    for k in r.s..r.e {
+        let x = c.src[k]
+        if x == 'I' || x == '\\' || (x >= '0' && x <= '9') { return false }
+    }
+    true
+}
+
+/// 葉・演算・Get以外の、いつも正確な数値
+fn exact(mut c: C, i: u64) {
+    let n = c.ns[i]
+    if is_bool(n.op) {
+        cond(mut c, i)
+        c.b(0xB8)
+        return
+    }
+    match n.op {
+        .Num => c.f64(n.f),
+        .Str => {
+            let v = number(c, c.strs[n.a].r)
+            if v.ok {
+                c.f64(v.v)
+            } else if zero_text(c, c.strs[n.a].r) {
+                c.f64(0.0)
+            } else {
+                let s = str_value(mut c, n.a)
+                c.i64(s)
+                c.call_(RT_NUM)
+            }
+        }
+        .Len => {
+            read(mut c, n.a)
+            c.b(0xB8)
+        }
+        .Find => {
+            laddr(mut c, n.a)
+            val(mut c, n.b)
+            c.call_(RT_LIST_FIND)
+        }
+        .StrLen => {
+            val(mut c, n.a)
+            c.call_(RT_LENGTH)
+        }
+        .Random => random(mut c, n),
+        .X => precise(mut c, 0),
+        .Y => precise(mut c, 8),
+        .Dir => self_f(mut c, 16),
+        .Volume => self_f(mut c, 32),
+        .Size => {
+            self_f(mut c, 24)
+            round(mut c)
+        }
+        .CosNum => {
+            c.get_(0)
+            c.mem(I32LD, 96)
+            c.i32(1)
+            c.b(0x6A)
+            c.b(0xB7)
+        }
+        .BackNum => {
+            c.addr(c.ts[0].at)
+            c.mem(I32LD, 96)
+            c.i32(1)
+            c.b(0x6A)
+            c.b(0xB7)
+        }
+        .Timer => io_f(mut c, 24),
+        .MouseX => io_f(mut c, 0),
+        .MouseY => io_f(mut c, 8),
+        .Days => c.call_(H_DAYS),
+        .Loud => c.call_(H_LOUDNESS),
+        .Current => {
+            c.i32(n.a.to_i64())
+            c.call_(H_CURRENT)
+        }
+        .Dist => {
+            c.get_(0)
+            val(mut c, n.a)
+            c.call_(H_DISTANCE)
+        }
+        _ => {
+            val(mut c, i)
+            c.call_(RT_NUM)
+        }
+    }
+}
+
+fn self_f(mut c: C, off: u64) {
+    c.get_(0)
+    c.mem(F64LD, off)
+}
+
+fn io_f(mut c: C, off: u64) {
+    io(mut c)
+    c.mem(F64LD, off)
+}
+
+/// limitPrecision
+fn precise(mut c: C, off: u64) {
+    let x = local(mut c, TD)
+    let r = local(mut c, TD)
+    self_f(mut c, off)
+    c.tee_(x)
+    round(mut c)
+    c.tee_(r)
+    c.get_(x)
+    c.get_(x)
+    c.get_(r)
+    c.b(0xA1)
+    c.b(0x99)
+    c.f64(0.000000001)
+    c.b(0x63)
+    c.b(0x1B)
+    free(mut c, TD, x)
+    free(mut c, TD, r)
+}
+
+fn is_int(c: C, i: u64) -> bool {
+    let n = c.ns[i]
+    if n.op == Op.Num { return n.f == n.f.floor() }
+    let r = c.strs[n.a].r
+    for k in r.s..r.e { if c.src[k] == '.' { return false } }
+    true
+}
+
+fn cnum(c: C, i: u64) -> f64 {
+    let n = c.ns[i]
+    if n.op == Op.Num { return n.f }
+    number(c, c.strs[n.a].r).v
+}
+
+fn random(mut c: C, n: N) {
+    let ka = c.ns[n.a].op is .Num | .Str
+    let kb = c.ns[n.b].op is .Num | .Str
+    if ka && kb {
+        let a = cnum(c, n.a)
+        let b = cnum(c, n.b)
+        if a == b {
+            c.f64(a)
+            return
+        }
+        let lo = if a <= b { a } else { b }
+        let hi = if a <= b { b } else { a }
+        if is_int(c, n.a) && is_int(c, n.b) {
+            c.f64(lo)
+            c.call_(H_RANDOM)
+            c.f64(hi + 1.0 - lo)
+            c.b(0xA2)
+            c.b(0x9C)
+            c.b(0xA0)
+        } else {
+            c.call_(H_RANDOM)
+            c.f64(hi - lo)
+            c.b(0xA2)
+            c.f64(lo)
+            c.b(0xA0)
+        }
+        return
+    }
+    if ka && cnum(c, n.a) != cnum(c, n.a).floor() {
+        let a = cnum(c, n.a)
+        c.call_(H_RANDOM)
+        numx(mut c, n.b)
+        c.f64(a)
+        c.b(0xA1)
+        c.b(0xA2)
+        c.f64(a)
+        c.b(0xA0)
+        return
+    }
+    // 両端が等しいときは乱数を引かない
+    let va = local(mut c, TL)
+    let vb = local(mut c, TL)
+    let x = local(mut c, TD)
+    val(mut c, n.a)
+    c.set_(va)
+    val(mut c, n.b)
+    c.set_(vb)
+    c.get_(va)
+    c.call_(RT_NUM)
+    c.tee_(x)
+    c.get_(vb)
+    c.call_(RT_NUM)
+    c.b(0x61)
+    c.b(0x04)
+    c.b(TD)
+    c.get_(x)
+    c.b(0x05)
+    c.call_(H_RANDOM)
+    c.get_(va)
+    c.get_(vb)
+    c.call_(RT_RANDOM)
+    c.b(0x0B)
+    free(mut c, TL, va)
+    free(mut c, TL, vb)
+    free(mut c, TD, x)
+}
+
+/// 厳密な経路の数値(NaNは0)
+fn ns(mut c: C, i: u64) {
+    let n = c.ns[i]
+    if is_arith(n.op) {
+        nv(mut c, i)
+        if (n.m & 4) != 0 { chk(mut c) }
+        return
+    }
+    if is_leaf(n.op) || n.op == Op.Get {
+        if n.op != Op.Get && small(n.m) {
+            leaf_f(mut c, i)
+            return
+        }
+        vs(mut c, i)
+        if (n.m & 48) == 0 {
+            c.b(0xBF)
+            chk(mut c)
+        } else {
+            c.call_(RT_NUM)
+        }
+        return
+    }
+    exact(mut c, i)
+    if (n.m & 4) != 0 { chk(mut c) }
+}
+
+/// 厳密な経路の演算。結果のNaNは残す
+fn nv(mut c: C, i: u64) {
+    let n = c.ns[i]
+    ns(mut c, n.a)
+    if is_binary(n.op) { ns(mut c, n.b) }
+    oper(mut c, n.op)
+}
+
+/// 静的に整数と分かる添字。TurboWarpはこのとき32ビットへの折り返しをしない
+fn whole(c: C, i: u64) -> bool {
+    let n = c.ns[i]
+    if n.op is .Num | .Str { return cnum(c, i) == cnum(c, i).floor() }
+    if n.op is .Add | .Sub | .Mul { return whole(c, n.a) && whole(c, n.b) }
+    n.op is .Floor | .Ceil | .Round | .Len | .Find | .StrLen | .CosNum | .BackNum
+}
+
+/// 折り返しで範囲内に入りうる大きな値を、必ず範囲外になる値へ寄せる
+fn unwrapped(mut c: C) {
+    c.f64(2000000000.0)
+    c.b(0xA4)
+    c.f64(-1.0)
+    c.b(0xA5)
+}
+
+/// 厳密な経路の値
+fn vs(mut c: C, i: u64) {
+    let n = c.ns[i]
+    if n.op == Op.Get {
+        laddr(mut c, n.a)
+        if c.ns[n.b].op != Op.Str && whole(c, n.b) {
+            ns(mut c, n.b)
+            unwrapped(mut c)
+            c.b(0xBD)
+        } else {
+            vs(mut c, n.b)
+        }
+        c.call_(RT_LIST_GET)
+        return
+    }
+    if is_arith(n.op) {
+        nv(mut c, i)
+        c.b(0xBD)
+        return
+    }
+    val(mut c, i)
+}
+
+/// 積まれたf64がNaNなら、厳密な経路の結果に置き換える
+fn redo(mut c: C, i: u64, strict: bool) {
+    let t = local(mut c, TD)
+    c.tee_(t)
+    c.get_(t)
+    c.b(0x62)
+    c.b(0x04)
+    c.b(0x40)
+    let was = c.cold
+    c.cold = true
+    if strict { ns(mut c, i) } else { nv(mut c, i) }
+    c.cold = was
+    c.set_(t)
+    c.b(0x0B)
+    c.get_(t)
+    free(mut c, TD, t)
+}
+
+/// 数値としての値。NaNは0(TurboWarpのCAST_NUMBER)
+pub fn numx(mut c: C, i: u64) {
+    pre(mut c, i)
+    let n = c.ns[i]
+    nf(mut c, i)
+    if is_leaf(n.op) && (n.m & 48) == 0 {
+        if !small(n.m) { chk(mut c) }
+        return
+    }
+    if is_arith(n.op) || is_leaf(n.op) || n.op == Op.Get {
+        if c.bail[i] { redo(mut c, i, true) }
+        return
+    }
+    if (n.m & 4) != 0 { chk(mut c) }
+}
+
+/// 演算の結果。NaNはNaNのまま
+fn numn(mut c: C, i: u64) {
+    pre(mut c, i)
+    nf(mut c, i)
+    if c.bail[i] && is_arith(c.ns[i].op) { redo(mut c, i, false) }
+}
+
+/// f64のまま保存してよい式か
+pub fn plain_number(c: C, i: u64) -> bool {
+    let n = c.ns[i]
+    is_arith(n.op) || (is_leaf(n.op) && small(n.m)) || (n.op is .Num | .Len | .Find | .StrLen | .Random | .X | .Y | .Dir | .Size | .CosNum | .BackNum | .Timer | .MouseX | .MouseY | .Days | .Current | .Dist | .Loud | .Volume)
+}
+
+/// 入れるときに数値へ直しうる値か。joinは続けて伸ばすことが多いので文字列のまま置く
+pub fn strung(c: C, i: u64) -> bool {
+    let n = c.ns[i]
+    !c.conflict && (n.m & 16) != 0 && !(n.op is .Join | .Str | .Contents)
+}
+
+/// 変数・リスト・引数へ入れる値(i64)。数値の表示とまったく同じ文字列は数値にして入れる。
+/// 作品からは見分けがつかず、以後の計算で毎回読み直さずに済む(名前が数字のコスチュームがある作品ではしない)
+pub fn stored(mut c: C, i: u64) {
+    val(mut c, i)
+    if !strung(c, i) { return }
+    let t = local(mut c, TL)
+    c.tee_(t)
+    c.i64(TAG_STR)
+    c.b(0x5A)
+    c.b(0x04)
+    c.b(TL)
+    c.get_(t)
+    c.call_(RT_CANON)
+    c.b(0x05)
+    c.get_(t)
+    c.b(0x0B)
+    free(mut c, TL, t)
+}
+
+/// 任意の値(i64)
+pub fn val(mut c: C, i: u64) {
+    pre(mut c, i)
+    let n = c.ns[i]
+    if n.op == Op.Num {
+        c.i64(n.f.to_bits())
+        return
+    }
+    if is_leaf(n.op) {
+        leaf_v(mut c, i)
+        return
+    }
+    if plain_number(c, i) {
+        numn(mut c, i)
+        c.b(0xBD)
+        return
+    }
+    if is_bool(n.op) {
+        cond(mut c, i)
+        c.b(0xAD)
+        c.i64(TAG_BOOL)
+        c.b(0x84)
+        return
+    }
+    match n.op {
+        .Str => {
+            let s = str_value(mut c, n.a)
+            c.i64(s)
+        }
+        .Get => {
+            let t = local(mut c, TI)
+            index(mut c, n.b)
+            c.set_(t)
+            inside(mut c, n.a, t)
+            c.b(0x04)
+            c.b(TL)
+            elem(mut c, n.a, t)
+            c.mem(I64LD, 0)
+            c.b(0x05)
+            let was = c.cold
+            c.cold = true
+            vs(mut c, i)
+            c.cold = was
+            c.b(0x0B)
+            free(mut c, TI, t)
+        }
+        .Contents => {
+            laddr(mut c, n.a)
+            c.call_(RT_LIST_STRING)
+        }
+        .Join => {
+            val(mut c, n.a)
+            val(mut c, n.b)
+            c.call_(RT_JOIN)
+        }
+        .Letter => {
+            numx(mut c, n.a)
+            if whole(c, n.a) { unwrapped(mut c) }
+            val(mut c, n.b)
+            c.call_(RT_LETTER)
+        }
+        .CosName => {
+            c.addr(c.names)
+            c.get_(0)
+            c.mem(I32LD, 188)
+            c.get_(0)
+            c.mem(I32LD, 96)
+            name_at(mut c)
+        }
+        .BackName => {
+            c.addr(c.names)
+            c.i32(0)
+            c.addr(c.ts[0].at)
+            c.mem(I32LD, 96)
+            name_at(mut c)
+        }
+        .Answer => {
+            io(mut c)
+            c.mem(I64LD, 72)
+        }
+        .User => {
+            io(mut c)
+            c.mem(I64LD, 64)
+        }
+        .LastKey => c.call_(H_LAST_KEY),
+        .UserId => c.call_(H_USER_ID),
+        .Of => {
+            flush_kept(mut c)
+            val(mut c, n.a)
+            val(mut c, n.b)
+            c.get_(0)
+            c.call_(H_OF)
+        }
+        .Call => {
+            let p = c.args[n.a]
+            if c.ps[p].y {
+                c.unsup.push(c.ps[p].code)
+                c.f64(0.0)
+                c.b(0xBD)
+            } else {
+                call_plain(mut c, n.a)
+                if !c.ps[p].ret { c.i64(0) }
+            }
+        }
+        _ => c.i64(0)
+    }
+}
+
+fn name_at(mut c: C) {
+    c.b(0x6A)
+    c.i32(3)
+    c.b(0x74)
+    c.b(0x6A)
+    c.mem(I64LD, 0)
+}
+
+/// 中断しない手続きを呼ぶ
+pub fn call_plain(mut c: C, k: u64) {
+    let p = c.ps[c.args[k]]
+    c.get_(0)
+    for i in 0..p.an {
+        let a = c.args[k + 1 + i]
+        if plain_number(c, a) { numn(mut c, a) } else {
+            stored(mut c, a)
+            c.b(0xBF)
+        }
+    }
+    before_call(mut c, c.args[k])
+    c.call_(p.fidx)
+    after_call(mut c, c.args[k])
+}
+
+/// いつ評価しても害のない軽い数値計算・比較の手間。そうでなければ大きな値
+pub fn cost(c: C, i: u64) -> u64 {
+    let n = c.ns[i]
+    let no: u64 = 1000
+    if n.op is .Num | .Tmp | .True { return 0 }
+    if is_leaf(n.op) { return if (n.m & 48) == 0 { 0 } else { no } }
+    if n.op is .Lt | .Gt | .Eq | .And | .Or | .Add | .Sub | .Mul { return 1 + cost(c, n.a) + cost(c, n.b) }
+    if n.op is .Not | .Abs | .Floor | .Ceil | .Round { return 1 + cost(c, n.a) }
+    no
+}
+
+/// 条件(i32の0/1)
+pub fn cond(mut c: C, i: u64) {
+    pre(mut c, i)
+    let n = c.ns[i]
+    match n.op {
+        .True => c.i32(1),
+        .Num => c.i32(if n.f != 0.0 { 1 } else { 0 }),
+        .Lt | .Gt | .Eq => compare(mut c, n),
+        .Not => {
+            cond(mut c, n.a)
+            c.b(0x45)
+        }
+        .And | .Or => {
+            if batch_cond(mut c, i) { return }
+            // 右側は評価されないことがあるので、呼び出しに備えた書き込みは先に済ませる
+            if has_call(c, n.b) { flush(mut c) }
+            cond(mut c, n.a)
+            if cost(c, n.b) <= 6 {
+                cond(mut c, n.b)
+                c.b(if n.op == Op.And { 0x71 } else { 0x72 })
+                return
+            }
+            c.b(0x04)
+            c.b(TI)
+            let before = c.have.clone()
+            if n.op == Op.And { cond(mut c, n.b) } else { c.i32(1) }
+            c.b(0x05)
+            if n.op == Op.And { c.i32(0) } else { cond(mut c, n.b) }
+            c.b(0x0B)
+            meet(mut c, before)
+        }
+        .Has => {
+            laddr(mut c, n.a)
+            val(mut c, n.b)
+            c.call_(RT_LIST_HAS)
+        }
+        .Contains => {
+            val(mut c, n.a)
+            val(mut c, n.b)
+            c.call_(RT_CONTAINS)
+        }
+        .MouseDown => {
+            io(mut c)
+            c.mem(I32LD, 16)
+        }
+        .Key => key(mut c, n.a),
+        .Touching => {
+            c.get_(0)
+            val(mut c, n.a)
+            c.call_(H_TOUCHING)
+        }
+        .TouchColor => {
+            c.get_(0)
+            val(mut c, n.a)
+            c.call_(H_TOUCHING_COLOR)
+        }
+        .ColorTouch => {
+            c.get_(0)
+            val(mut c, n.a)
+            val(mut c, n.b)
+            c.call_(H_COLOR_TOUCHING)
+        }
+        .Online => c.call_(H_ONLINE),
+        _ => {
+            if (n.m & 48) == 0 && (is_leaf(n.op) || plain_number(c, i)) {
+                // NaNと空文字は偽
+                if is_leaf(n.op) { leaf_f(mut c, i) } else { numn(mut c, i) }
+                c.b(0x99)
+                c.f64(0.0)
+                c.b(0x64)
+            } else {
+                val(mut c, i)
+                if n.m == 32 {
+                    c.b(0xA7)
+                    c.i32(1)
+                    c.b(0x71)
+                } else {
+                    c.call_(RT_BOOL)
+                }
+            }
+        }
+    }
+}
+
+fn key(mut c: C, a: u64) {
+    let n = c.ns[a]
+    if n.op == Op.Str {
+        let r = c.strs[n.a].r
+        let names: Vec<str> = ["any", "space", "left arrow", "up arrow", "right arrow", "down arrow", "enter"]
+        let codes: Vec<u64> = [0, 32, 128, 129, 130, 131, 132]
+        let k: u64 = NONE
+        for i in 0..names.len() { if eqs(c, r, names[i]) { k = codes[i] } }
+        if r.e == r.s + 1 {
+            let x = c.src[r.s]
+            if x >= 'a' && x <= 'z' { k = x.to_u64() - 32 }
+            if x >= 'A' && x <= 'Z' { k = x.to_u64() }
+        }
+        if k != NONE {
+            io(mut c)
+            c.mem(I32LD8, 128 + k)
+            return
+        }
+    }
+    if n.op == Op.Num && n.f >= 0.0 && n.f <= 9.0 && n.f == n.f.floor() {
+        io(mut c)
+        c.mem(I32LD8, 128 + 48 + n.f.to_u64())
+        return
+    }
+    val(mut c, a)
+    c.call_(H_KEY)
+}
+
+/// 数字でも特別な綴りでもない文字列定数か(数値や真偽値と等しくなりえない)
+fn wordy(c: C, i: u64) -> bool {
+    let n = c.ns[i]
+    if n.op != Op.Str { return false }
+    let r = c.strs[n.a].r
+    if r.s == r.e { return true }
+    let x = c.src[r.s]
+    if !((x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z') || x >= 128 || x == '_') { return false }
+    let y = x | 32
+    !(y == 'n' || y == 'i' || y == 't' || y == 'f') || r.e - r.s > 8
+}
+
+fn slow_op(o: Op) -> u64 { if o == Op.Eq { RT_EQ } else { if o == Op.Lt { RT_LT } else { RT_GT } } }
+
+/// 数字・空白・制御文字・符号・点でない1文字の文字列定数なら、小文字にしたその文字。でなければ0
+fn one_char(c: C, i: u64) -> u64 {
+    let n = c.ns[i]
+    if n.op != Op.Str { return 0 }
+    let r = c.strs[n.a].r
+    if r.e - r.s != 1 { return 0 }
+    let x = c.src[r.s]
+    if x <= ' ' || x >= 127 || (x >= '0' && x <= '9') || x == '+' || x == '-' || x == '.' { return 0 }
+    if x >= 'A' && x <= 'Z' { return (x + 32).to_u64() }
+    x.to_u64()
+}
+
+fn compare(mut c: C, n: N) {
+    let a = c.ns[n.a]
+    let b = c.ns[n.b]
+    if n.op == Op.Eq {
+        let la = a.op == Op.Letter && one_char(c, n.b) > 0
+        if la || (b.op == Op.Letter && one_char(c, n.a) > 0) {
+            let l = if la { a } else { b }
+            numx(mut c, l.a)
+            if whole(c, l.a) { unwrapped(mut c) }
+            val(mut c, l.b)
+            c.i32(one_char(c, if la { n.b } else { n.a }).to_i64())
+            c.call_(RT_LETTER_IS)
+            return
+        }
+        if a.op == Op.Join {
+            val(mut c, a.a)
+            val(mut c, a.b)
+            val(mut c, n.b)
+            c.call_(RT_EQ_JOIN)
+            return
+        }
+    }
+    if n.op == Op.Eq && (wordy(c, n.a) || wordy(c, n.b)) {
+        let k = if wordy(c, n.a) { n.a } else { n.b }
+        let x = if k == n.a { n.b } else { n.a }
+        let t = local(mut c, TL)
+        val(mut c, x)
+        c.tee_(t)
+        c.i64(TAG_BOOL | 0xFFFF_FFFF)
+        c.b(0x56)
+        c.b(0x04)
+        c.b(TI)
+        c.get_(t)
+        val(mut c, k)
+        c.call_(RT_EQ)
+        c.b(0x05)
+        c.i32(0)
+        c.b(0x0B)
+        free(mut c, TL, t)
+        return
+    }
+    let fast = !(a.op is .Str | .Join | .Letter | .Answer) && !(b.op is .Str | .Join | .Letter | .Answer)
+    if !fast {
+        val(mut c, n.a)
+        val(mut c, n.b)
+        c.call_(slow_op(n.op))
+        return
+    }
+    let op: u8 = if n.op == Op.Eq { 0x61 } else { if n.op == Op.Lt { 0x63 } else { 0x64 } }
+    let ba = c.bail[n.a]
+    let bb = c.bail[n.b]
+    // 等号で、片方が必ず数値、もう片方が変換の要らない葉なら、NaN(と空文字)は偽でよい
+    let easy = n.op == Op.Eq && ((!ba && is_leaf(b.op) && (b.m & 48) == 0) || (!bb && is_leaf(a.op) && (a.m & 48) == 0))
+    if easy || (!ba && !bb) {
+        nf(mut c, n.a)
+        nf(mut c, n.b)
+        c.b(op)
+        return
+    }
+    let x = local(mut c, TD)
+    let y = local(mut c, TD)
+    // 比較の結果そのものでは分岐しない。分岐するのは、めったに起きないNaNのときだけ
+    let r = local(mut c, TI)
+    nf(mut c, n.a)
+    c.tee_(x)
+    nf(mut c, n.b)
+    c.tee_(y)
+    c.b(op)
+    c.set_(r)
+    if ba {
+        c.get_(x)
+        c.get_(x)
+        c.b(0x62)
+    }
+    if bb {
+        c.get_(y)
+        c.get_(y)
+        c.b(0x62)
+    }
+    if ba && bb { c.b(0x72) }
+    c.b(0x04)
+    c.b(0x40)
+    let was = c.cold
+    c.cold = true
+    side(mut c, n.a, b.m)
+    side(mut c, n.b, a.m)
+    c.cold = was
+    c.call_(slow_op(n.op))
+    c.set_(r)
+    c.b(0x0B)
+    c.get_(r)
+    free(mut c, TI, r)
+    free(mut c, TD, x)
+    free(mut c, TD, y)
+}
+
+/// 比較の片側。真偽値と分かっていて相手が数値なら、TurboWarpは真偽値を数値として比べる
+fn side(mut c: C, i: u64, other: u64) {
+    if is_bool(c.ns[i].op) && (other & 56) == 0 {
+        nf(mut c, i)
+        c.b(0xBD)
+    } else {
+        vs(mut c, i)
+    }
+}
+
+fn has_call(c: C, i: u64) -> bool {
+    if !c.imp[i] { return false }
+    let n = c.ns[i]
+    if n.op == Op.Call { return true }
+    if n.op is .Get | .Has | .Find { return has_call(c, n.b) }
+    if n.op == Op.Random || is_binary(n.op) || (n.op is .Lt | .Gt | .Eq | .And | .Or | .Join | .Letter | .Contains | .ColorTouch | .Of) { return has_call(c, n.a) || has_call(c, n.b) }
+    if is_arith(n.op) || (n.op is .Not | .StrLen | .Key | .Touching | .TouchColor | .Dist) { return has_call(c, n.a) }
+    false
+}
+
+/// 根の式を作る前に、2回評価できない部分式(乱数・呼び出し・重い処理)を一時変数へ出す
+fn pre(mut c: C, i: u64) {
+    if !c.imp[i] { return }
+    let n = c.ns[i]
+    let calls = has_call(c, i)
+    c.imp[i] = false
+    if n.op is .And | .Or | .Call { return }
+    if n.op is .Get | .Has | .Find {
+        lift(mut c, n.b)
+        return
+    }
+    if n.op == Op.Eq && !calls {
+        // compareが専用の処理にまとめる形。中身だけを先に出す
+        let l = c.ns[n.a].op == Op.Join || (c.ns[n.a].op == Op.Letter && one_char(c, n.b) > 0)
+        if l || (c.ns[n.b].op == Op.Letter && one_char(c, n.a) > 0) {
+            let j = c.ns[if l { n.a } else { n.b }]
+            c.imp[if l { n.a } else { n.b }] = false
+            lift(mut c, j.a)
+            lift(mut c, j.b)
+            lift(mut c, if l { n.b } else { n.a })
+            return
+        }
+    }
+    if n.op == Op.Random || is_binary(n.op) || (n.op is .Lt | .Gt | .Eq | .Join | .Letter | .Contains | .ColorTouch | .Of) {
+        if calls && has_call(c, n.b) && !(c.ns[n.a].op is .Num | .Str) { spill(mut c, n.a) } else { lift(mut c, n.a) }
+        lift(mut c, n.b)
+        return
+    }
+    if is_arith(n.op) || (n.op is .Not | .StrLen | .Key | .Touching | .TouchColor | .Dist) { lift(mut c, n.a) }
+}
+
+fn lift(mut c: C, i: u64) {
+    if !c.imp[i] { return }
+    if is_arith(c.ns[i].op) || c.ns[i].op == Op.Get { pre(mut c, i) } else { spill(mut c, i) }
+}
+
+fn spill(mut c: C, i: u64) {
+    let n = c.ns[i]
+    if plain_number(c, i) {
+        let t = local(mut c, TD)
+        numn(mut c, i)
+        c.set_(t)
+        c.td.push(t)
+        c.ns[i] = N { op: .Tmp, m: n.m, a: t, b: 0, c: 0, f: 0.0 }
+    } else {
+        let t = local(mut c, TL)
+        val(mut c, i)
+        c.set_(t)
+        c.tl.push(t)
+        c.ns[i] = N { op: .Tmp, m: n.m, a: t, b: 1, c: 0, f: 0.0 }
+    }
+    c.imp[i] = false
+    c.bail[i] = !small(n.m)
+}

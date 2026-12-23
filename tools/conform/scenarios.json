@@ -1,0 +1,450 @@
+{
+  "version": 1,
+  "frameSemantics": "frame 1 is the first runtime._step after greenFlag; an action at frame N is applied immediately before stepping frame N",
+  "projects": {
+    "1450857317": {
+      "group": "movie",
+      "loadingEnd": 1,
+      "confidence": "high",
+      "rationale": "movie/intro projects begin their rendered timeline immediately",
+      "note": "TurboWarp screenshot inspection; no menu interaction found",
+      "actions": []
+    },
+    "1441624190": {
+      "group": "movie",
+      "loadingEnd": 1,
+      "confidence": "high",
+      "rationale": "movie/intro projects begin their rendered timeline immediately",
+      "note": "TurboWarp screenshot inspection; no menu interaction found",
+      "actions": []
+    },
+    "1396680067": {
+      "group": "movie",
+      "loadingEnd": 1,
+      "confidence": "high",
+      "rationale": "movie/intro projects begin their rendered timeline immediately",
+      "note": "TurboWarp screenshot inspection; no menu interaction found",
+      "actions": []
+    },
+    "1369125518": {
+      "group": "movie",
+      "loadingEnd": 1,
+      "confidence": "high",
+      "rationale": "movie/intro projects begin their rendered timeline immediately",
+      "note": "TurboWarp screenshot inspection; no menu interaction found",
+      "actions": []
+    },
+    "1350569804": {
+      "group": "movie",
+      "loadingEnd": 1,
+      "confidence": "high",
+      "rationale": "movie/intro projects begin their rendered timeline immediately",
+      "note": "TurboWarp screenshot inspection; no menu interaction found",
+      "actions": []
+    },
+    "1440095571": {
+      "group": "3d",
+      "loadingEnd": 4,
+      "confidence": "high",
+      "rationale": "virtual-clock CPU profile has initialization spikes in frames 2-4 and steady rendering from frame 5",
+      "note": "despite the earlier blank-at-frame-60 report, current TurboWarp probes show the baked room already rendered by frame 30-60",
+      "actions": [
+        {
+          "frame": 65,
+          "type": "key",
+          "key": "w",
+          "down": true
+        },
+        {
+          "frame": 90,
+          "type": "key",
+          "key": "w",
+          "down": false
+        }
+      ]
+    },
+    "1396193141": {
+      "group": "3d",
+      "loadingEnd": 320,
+      "confidence": "low",
+      "rationale": "visual/state probe: frames 1-319 burn about 25 ms CPU per frame in the path tracer with no visible output; around frame 320 the CPU drops to about 0.2-4 ms and ray state changes, but the stage is still black through frame 600, so real-content entry could not be confirmed",
+      "note": "UNRESOLVED: metadata warns that initial loading takes time; no menu was found, but the TurboWarp headless probe remains black even at frame 600. W input is deferred until after the CPU loading phase",
+      "actions": [
+        {
+          "frame": 340,
+          "type": "key",
+          "key": "w",
+          "down": true
+        },
+        {
+          "frame": 370,
+          "type": "key",
+          "key": "w",
+          "down": false
+        }
+      ]
+    },
+    "1393314031": {
+      "group": "3d",
+      "loadingEnd": 664,
+      "confidence": "high",
+      "rationale": "exact one-frame virtual-clock probe: flatten reaches 99.3% at frame 664; frame 665 logs \"now rendering...\" and is the first rendering frame",
+      "note": "ray/path tracer has no menu; initialization is long-running script work; exact transition measured in out/probe-state/1393314031-exact.json",
+      "actions": [],
+      "compareOffsets": [
+        0,
+        1,
+        5
+      ],
+      "benchSteadyFrames": 5
+    },
+    "1389090246": {
+      "group": "3d",
+      "loadingEnd": 1,
+      "confidence": "medium",
+      "rationale": "no separate multi-frame script loading was visible; loading is contained in the first script frame",
+      "note": "starts in/already reaches interactive content; short bounded W-key movement exercises the scene without a long deterministic camera path",
+      "actions": [
+        {
+          "frame": 65,
+          "type": "key",
+          "key": "w",
+          "down": true
+        },
+        {
+          "frame": 90,
+          "type": "key",
+          "key": "w",
+          "down": false
+        }
+      ]
+    },
+    "1294767233": {
+      "group": "3d",
+      "loadingEnd": 1,
+      "confidence": "medium",
+      "rationale": "no separate multi-frame script loading was visible; loading is contained in the first script frame",
+      "note": "starts in/already reaches interactive content; short bounded W-key movement exercises the scene without a long deterministic camera path",
+      "actions": [
+        {
+          "frame": 65,
+          "type": "key",
+          "key": "w",
+          "down": true
+        },
+        {
+          "frame": 90,
+          "type": "key",
+          "key": "w",
+          "down": false
+        }
+      ]
+    },
+    "1292835331": {
+      "group": "3d",
+      "loadingEnd": 1,
+      "confidence": "medium",
+      "rationale": "no separate multi-frame script loading was visible; loading is contained in the first script frame",
+      "note": "TurboWarp screenshot inspection; no menu interaction found",
+      "actions": []
+    },
+    "1287955754": {
+      "group": "3d",
+      "loadingEnd": 4979,
+      "confidence": "high",
+      "rationale": "fine virtual-clock state probe: log switches from buildBvh to \"now rendering...\" between frames 4979 and 4980; frame 4980 is the first rendering frame",
+      "note": "ray/path tracer has no menu; initialization is long-running script work and the first visible output may remain blank until rendering completes",
+      "actions": [],
+      "compareOffsets": [
+        0,
+        1,
+        10
+      ],
+      "benchSteadyFrames": 10
+    },
+    "1258946197": {
+      "group": "3d",
+      "loadingEnd": 1,
+      "confidence": "medium",
+      "rationale": "visual/CPU probe: the terrain demo is already rendering in frame 1; initialization is contained in the first script frame, and W input changes the camera/scene later",
+      "note": "the earlier menu report was not reproduced: screenshots show the sky/fog/green-plane demo itself rather than a menu; W movement is verified visually, but human confirmation is still useful because the demo is visually sparse",
+      "actions": [
+        {
+          "frame": 65,
+          "type": "key",
+          "key": "w",
+          "down": true
+        },
+        {
+          "frame": 90,
+          "type": "key",
+          "key": "w",
+          "down": false
+        }
+      ]
+    },
+    "1258942019": {
+      "group": "3d",
+      "loadingEnd": 1,
+      "confidence": "high",
+      "rationale": "screenshot inspection: the textured-quadrilateral demo with four red draggable handles is visible from frame 1; initialization is contained in the first script frame",
+      "note": "no menu interaction found; the red handles are Scratch-draggable sprites, and the harness mouse API does not reproduce GUI sprite dragging, so the deterministic scenario leaves the demo at rest",
+      "actions": []
+    },
+    "1252288958": {
+      "group": "3d",
+      "loadingEnd": 1,
+      "confidence": "medium",
+      "rationale": "no separate multi-frame script loading was visible; loading is contained in the first script frame",
+      "note": "starts in/already reaches interactive content; short bounded W-key movement exercises the scene without a long deterministic camera path",
+      "actions": [
+        {
+          "frame": 65,
+          "type": "key",
+          "key": "w",
+          "down": true
+        },
+        {
+          "frame": 90,
+          "type": "key",
+          "key": "w",
+          "down": false
+        }
+      ]
+    },
+    "1243081774": {
+      "group": "3d",
+      "loadingEnd": 1,
+      "confidence": "medium",
+      "rationale": "no separate multi-frame script loading was visible; loading is contained in the first script frame",
+      "note": "starts in/already reaches interactive content; short bounded W-key movement exercises the scene without a long deterministic camera path",
+      "actions": [
+        {
+          "frame": 65,
+          "type": "key",
+          "key": "w",
+          "down": true
+        },
+        {
+          "frame": 90,
+          "type": "key",
+          "key": "w",
+          "down": false
+        }
+      ]
+    },
+    "1240343042": {
+      "group": "3d",
+      "loadingEnd": 1,
+      "confidence": "medium",
+      "rationale": "no separate multi-frame script loading was visible; loading is contained in the first script frame",
+      "note": "starts in/already reaches interactive content; short bounded W-key movement exercises the scene without a long deterministic camera path",
+      "actions": [
+        {
+          "frame": 65,
+          "type": "key",
+          "key": "w",
+          "down": true
+        },
+        {
+          "frame": 90,
+          "type": "key",
+          "key": "w",
+          "down": false
+        }
+      ]
+    },
+    "1133344014": {
+      "group": "3d",
+      "loadingEnd": 1,
+      "confidence": "medium",
+      "rationale": "no separate multi-frame script loading was visible; loading is contained in the first script frame",
+      "note": "starts in/already reaches interactive content; short bounded W-key movement exercises the scene without a long deterministic camera path",
+      "actions": [
+        {
+          "frame": 65,
+          "type": "key",
+          "key": "w",
+          "down": true
+        },
+        {
+          "frame": 90,
+          "type": "key",
+          "key": "w",
+          "down": false
+        }
+      ]
+    },
+    "1226237909": {
+      "group": "3d",
+      "loadingEnd": 1,
+      "confidence": "medium",
+      "rationale": "no separate multi-frame script loading was visible; loading is contained in the first script frame",
+      "note": "TurboWarp screenshot inspection; no menu interaction found",
+      "actions": []
+    },
+    "1223861865": {
+      "group": "3d",
+      "loadingEnd": 25,
+      "confidence": "high",
+      "rationale": "visual/CPU probe: frames 1-24 have repeated 70-310 ms initialization/transition spikes with two active threads; frame 25 has a 1098 ms final load spike and drops to one steady renderer thread; frame 26 begins steady rendering",
+      "note": "starts in interactive content after the script loading phase; short bounded W-key movement exercises the scene without a long deterministic camera path; measured in out/probe-visual/1223861865.json",
+      "actions": [
+        {
+          "frame": 65,
+          "type": "key",
+          "key": "w",
+          "down": true
+        },
+        {
+          "frame": 90,
+          "type": "key",
+          "key": "w",
+          "down": false
+        }
+      ]
+    },
+    "1220329768": {
+      "group": "3d",
+      "loadingEnd": 66,
+      "confidence": "high",
+      "rationale": "visual/CPU probe: repeated 40-305 ms model/texture scan batches continue through frame 66; the second loading thread disappears at frame 67 and frame 68 begins the steady rendering band",
+      "note": "starts in interactive content after script loading; short bounded W-key movement exercises the scene; measured in out/probe-visual/1220329768.json",
+      "actions": [
+        {
+          "frame": 75,
+          "type": "key",
+          "key": "w",
+          "down": true
+        },
+        {
+          "frame": 100,
+          "type": "key",
+          "key": "w",
+          "down": false
+        }
+      ]
+    },
+    "1214868119": {
+      "group": "3d",
+      "loadingEnd": 1,
+      "confidence": "medium",
+      "rationale": "no separate multi-frame script loading was visible; loading is contained in the first script frame",
+      "note": "starts in/already reaches interactive content; short bounded W-key movement exercises the scene without a long deterministic camera path",
+      "actions": [
+        {
+          "frame": 65,
+          "type": "key",
+          "key": "w",
+          "down": true
+        },
+        {
+          "frame": 90,
+          "type": "key",
+          "key": "w",
+          "down": false
+        }
+      ]
+    },
+    "1204954985": {
+      "group": "3d",
+      "loadingEnd": 1,
+      "confidence": "medium",
+      "rationale": "no separate multi-frame script loading was visible; loading is contained in the first script frame",
+      "note": "starts in/already reaches interactive content; short bounded W-key movement exercises the scene without a long deterministic camera path",
+      "actions": [
+        {
+          "frame": 65,
+          "type": "key",
+          "key": "w",
+          "down": true
+        },
+        {
+          "frame": 90,
+          "type": "key",
+          "key": "w",
+          "down": false
+        }
+      ]
+    },
+    "1186414251": {
+      "group": "3d",
+      "loadingEnd": 1,
+      "confidence": "medium",
+      "rationale": "no separate multi-frame script loading was visible; loading is contained in the first script frame",
+      "note": "starts in/already reaches interactive content; short bounded W-key movement exercises the scene without a long deterministic camera path",
+      "actions": [
+        {
+          "frame": 65,
+          "type": "key",
+          "key": "w",
+          "down": true
+        },
+        {
+          "frame": 90,
+          "type": "key",
+          "key": "w",
+          "down": false
+        }
+      ]
+    },
+    "1133343819": {
+      "group": "3d",
+      "loadingEnd": 1,
+      "confidence": "medium",
+      "rationale": "no separate multi-frame script loading was visible; loading is contained in the first script frame",
+      "note": "starts in/already reaches interactive content; short bounded W-key movement exercises the scene without a long deterministic camera path",
+      "actions": [
+        {
+          "frame": 65,
+          "type": "key",
+          "key": "w",
+          "down": true
+        },
+        {
+          "frame": 90,
+          "type": "key",
+          "key": "w",
+          "down": false
+        }
+      ]
+    },
+    "1156784152": {
+      "group": "3d",
+      "loadingEnd": 1,
+      "confidence": "medium",
+      "rationale": "no separate multi-frame script loading was visible; loading is contained in the first script frame",
+      "note": "TurboWarp screenshot inspection; no menu interaction found",
+      "actions": []
+    },
+    "1150661875": {
+      "group": "3d",
+      "loadingEnd": 1,
+      "confidence": "medium",
+      "rationale": "no separate multi-frame script loading was visible; loading is contained in the first script frame",
+      "note": "starts in/already reaches interactive content; short bounded W-key movement exercises the scene without a long deterministic camera path",
+      "actions": [
+        {
+          "frame": 65,
+          "type": "key",
+          "key": "w",
+          "down": true
+        },
+        {
+          "frame": 90,
+          "type": "key",
+          "key": "w",
+          "down": false
+        }
+      ]
+    },
+    "1133344062": {
+      "group": "3d",
+      "loadingEnd": 1,
+      "confidence": "medium",
+      "rationale": "no separate multi-frame script loading was visible; loading is contained in the first script frame",
+      "note": "TurboWarp screenshot inspection; no menu interaction found",
+      "actions": []
+    }
+  }
+}

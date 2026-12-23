@@ -1,0 +1,196 @@
+{
+  "frames": 4,
+  "state": [
+    {
+      "name": "Stage",
+      "clone": false,
+      "x": 0,
+      "y": 0,
+      "vars": [],
+      "lists": []
+    },
+    {
+      "name": "tester",
+      "clone": false,
+      "x": 0,
+      "y": 0,
+      "vars": [
+        [
+          "out:eq-num-str",
+          true
+        ],
+        [
+          "out:eq-leading",
+          true
+        ],
+        [
+          "out:eq-space",
+          true
+        ],
+        [
+          "out:eq-exp",
+          true
+        ],
+        [
+          "out:eq-nan",
+          true
+        ],
+        [
+          "out:eq-inf",
+          true
+        ],
+        [
+          "out:eq-negzero",
+          true
+        ],
+        [
+          "out:eq-case",
+          true
+        ],
+        [
+          "out:eq-unicode-case",
+          false
+        ],
+        [
+          "out:eq-empty-zero",
+          false
+        ],
+        [
+          "out:eq-space-zero",
+          false
+        ],
+        [
+          "out:eq-hex",
+          true
+        ],
+        [
+          "out:lt-numstr",
+          false
+        ],
+        [
+          "out:lt-alpha",
+          true
+        ],
+        [
+          "out:lt-case",
+          false
+        ],
+        [
+          "out:lt-numalpha",
+          true
+        ],
+        [
+          "out:lt-nan",
+          false
+        ],
+        [
+          "out:lt-negzero",
+          false
+        ],
+        [
+          "out:lt-infninf",
+          true
+        ],
+        [
+          "out:lt-big",
+          false
+        ],
+        [
+          "out:gt-numstr",
+          true
+        ],
+        [
+          "out:gt-alpha",
+          false
+        ],
+        [
+          "out:gt-case",
+          false
+        ],
+        [
+          "out:gt-numalpha",
+          false
+        ],
+        [
+          "out:gt-nan",
+          true
+        ],
+        [
+          "out:gt-negzero",
+          false
+        ],
+        [
+          "out:format:1e21",
+          "1e21"
+        ],
+        [
+          "out:format:1e20",
+          "1e20"
+        ],
+        [
+          "out:format:1e-7",
+          "1e-7"
+        ],
+        [
+          "out:format:0.000001",
+          "0.000001"
+        ],
+        [
+          "out:format:-0",
+          "-0"
+        ],
+        [
+          "out:format:NaN",
+          "NaN"
+        ],
+        [
+          "out:format:Infinity",
+          "Infinity"
+        ],
+        [
+          "out:format:-Infinity",
+          "-Infinity"
+        ],
+        [
+          "out:format:9007199254740993",
+          "9007199254740993"
+        ],
+        [
+          "out:format:0.30000000000000004",
+          "0.30000000000000004"
+        ],
+        [
+          "out:format:5e-324",
+          "5e-324"
+        ],
+        [
+          "out:format:1.7976931348623157e308",
+          "1.7976931348623157e308"
+        ],
+        [
+          "out:formatnum:0.30000000000000004",
+          "0.30000000000000004"
+        ],
+        [
+          "out:formatnum:1e+21",
+          "1e+21"
+        ],
+        [
+          "out:formatnum:1e-7",
+          "1e-7"
+        ],
+        [
+          "out:formatnum:0",
+          "0"
+        ],
+        [
+          "out:formatnum:9007199254740992",
+          "9007199254740992"
+        ]
+      ],
+      "lists": []
+    }
+  ],
+  "capturedWith": "TurboWarp pinned tools/ref",
+  "seed": 1234567
+}

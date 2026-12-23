@@ -1,0 +1,36 @@
+{
+  "frames": 9,
+  "state": [
+    {
+      "name": "Stage",
+      "clone": false,
+      "x": 0,
+      "y": 0,
+      "vars": [],
+      "lists": []
+    },
+    {
+      "name": "tester",
+      "clone": false,
+      "x": 0,
+      "y": 0,
+      "vars": [
+        [
+          "local",
+          5
+        ],
+        [
+          "out:original_done",
+          1
+        ],
+        [
+          "out:clone_started",
+          0
+        ]
+      ],
+      "lists": []
+    }
+  ],
+  "capturedWith": "TurboWarp pinned tools/ref",
+  "seed": 1234567
+}

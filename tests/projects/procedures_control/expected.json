@@ -1,0 +1,92 @@
+{
+  "frames": 30,
+  "state": [
+    {
+      "name": "Stage",
+      "clone": false,
+      "x": 0,
+      "y": 0,
+      "vars": [],
+      "lists": []
+    },
+    {
+      "name": "tester",
+      "clone": false,
+      "x": 0,
+      "y": 0,
+      "vars": [
+        [
+          "out:recwarp",
+          5
+        ],
+        [
+          "out:recslow",
+          3
+        ],
+        [
+          "out:warpcount",
+          5
+        ],
+        [
+          "out:warptime",
+          0
+        ],
+        [
+          "out:slowcount",
+          3
+        ],
+        [
+          "out:slowdone",
+          1
+        ],
+        [
+          "out:afterwarp",
+          5
+        ],
+        [
+          "out:afterrecwarp",
+          5
+        ],
+        [
+          "out:afterslow",
+          3
+        ],
+        [
+          "out:afterrecslow",
+          3
+        ],
+        [
+          "out:warpyield_count",
+          3
+        ],
+        [
+          "out:warpyield_done",
+          1
+        ],
+        [
+          "out:warpyield_aftercall",
+          3
+        ],
+        [
+          "idx",
+          5
+        ],
+        [
+          "out:for_each_sum",
+          15
+        ],
+        [
+          "out:for_each_last",
+          5
+        ],
+        [
+          "out:for_each_done",
+          1
+        ]
+      ],
+      "lists": []
+    }
+  ],
+  "capturedWith": "TurboWarp pinned tools/ref",
+  "seed": 1234567
+}

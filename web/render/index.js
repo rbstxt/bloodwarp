@@ -1,0 +1,1122 @@
+// MPL-2.0. WebGL renderer behaviour ported from TurboWarp scratch-render.
+import {tightBounds} from './hull.js';
+import {ortho, IDENTITY4, Affine, computeDrawableAffine, moveDrawableAffine, aabbFromAffine, Bounds} from './math.js';
+import {EFFECT_NAMES, convertEffects, effectMask, transformColor, transformPoint} from './effects.js';
+import {CostumeStore} from './costumes.js';
+import {BubbleStore} from './bubbles.js';
+import {Silhouette} from './silhouette.js';
+import {createProgram, spriteSources, uniformLocations, createTexture, setTextureFilter} from './gl.js';
+
+const FLOATS_PER_LINE = 10;
+const LINE_CAP_FLOATS = 65536;
+const INSTANCE_STRIDE = 40;
+const INSTANCE_CAPACITY = 26214; // a little over 1M floats, enough for the movie-project workloads
+const BG = [1, 1, 1, 1];
+
+const INSTANCED_VERT = `precision mediump float;
+uniform mat4 u_projectionMatrix;
+attribute vec2 a_position;
+attribute vec2 a_texCoord;
+attribute vec4 a_modelA;
+attribute vec2 a_modelB;
+attribute vec4 a_uvRect;
+attribute vec4 a_fx0;
+attribute vec3 a_fx1;
+attribute vec4 a_misc;
+attribute vec4 a_ortho;
+attribute vec4 a_viewport;
+attribute vec4 a_flags0;
+attribute vec4 a_flags1;
+varying vec2 v_texCoord;
+varying vec4 v_uvRect;
+varying vec4 v_fx0;
+varying vec3 v_fx1;
+varying vec4 v_misc;
+varying vec2 v_clipNdc;
+varying vec4 v_flags0;
+varying vec4 v_flags1;
+void main() {
+    vec2 world = vec2(
+        a_modelA.x * a_position.x + a_modelA.z * a_position.y + a_modelB.x,
+        a_modelA.y * a_position.x + a_modelA.w * a_position.y + a_modelB.y
+    );
+    vec2 preViewport = vec2(
+        a_ortho.x * world.x + a_ortho.y,
+        a_ortho.z * world.y + a_ortho.w
+    );
+    vec2 positioned = vec2(
+        a_viewport.x * preViewport.x + a_viewport.y,
+        a_viewport.z * preViewport.y + a_viewport.w
+    );
+    gl_Position = u_projectionMatrix * vec4(positioned, 0.0, 1.0);
+    v_texCoord = a_texCoord;
+    v_uvRect = a_uvRect;
+    v_fx0 = a_fx0;
+    v_fx1 = a_fx1;
+    v_misc = a_misc;
+    v_clipNdc = preViewport;
+    v_flags0 = a_flags0;
+    v_flags1 = a_flags1;
+}`;
+
+const INSTANCED_FRAG = `precision mediump float;
+uniform sampler2D u_skin;
+uniform sampler2D u_skinNearest;
+varying vec2 v_texCoord;
+varying vec4 v_uvRect;
+varying vec4 v_fx0;
+varying vec3 v_fx1;
+varying vec4 v_misc;
+varying vec2 v_clipNdc;
+varying vec4 v_flags0;
+varying vec4 v_flags1;
+const float epsilon = 1e-3;
+vec3 convertRGB2HSV(vec3 rgb) {
+    const vec4 hueOffsets = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    vec4 temp1 = rgb.b > rgb.g ? vec4(rgb.bg, hueOffsets.wz) : vec4(rgb.gb, hueOffsets.xy);
+    vec4 temp2 = rgb.r > temp1.x ? vec4(rgb.r, temp1.yzx) : vec4(temp1.xyw, rgb.r);
+    float m = min(temp2.y, temp2.w);
+    float C = temp2.x - m;
+    float V = temp2.x;
+    return vec3(abs(temp2.z + (temp2.w - temp2.y) / (6.0 * C + epsilon)), C / (temp2.x + epsilon), V);
+}
+vec3 convertHue2RGB(float hue) {
+    float r = abs(hue * 6.0 - 3.0) - 1.0;
+    float g = 2.0 - abs(hue * 6.0 - 2.0);
+    float b = 2.0 - abs(hue * 6.0 - 4.0);
+    return clamp(vec3(r, g, b), 0.0, 1.0);
+}
+vec3 convertHSV2RGB(vec3 hsv) {
+    vec3 rgb = convertHue2RGB(hsv.x);
+    float c = hsv.z * hsv.y;
+    return rgb * c + hsv.z - c;
+}
+const vec2 kCenter = vec2(0.5, 0.5);
+void main() {
+    if (v_misc.w > 0.5 && (abs(v_clipNdc.x) > 1.0 || abs(v_clipNdc.y) > 1.0)) discard;
+    vec2 texcoord0 = v_texCoord;
+    if (v_flags1.x > 0.5) texcoord0 = fract(v_fx1.x * texcoord0);
+    if (v_flags0.w > 0.5) {
+        vec2 pixelTexelSize = v_misc.yz / v_fx0.w;
+        texcoord0 = (floor(texcoord0 * pixelTexelSize) + kCenter) / pixelTexelSize;
+    }
+    if (v_flags0.z > 0.5) {
+        const float kRadius = 0.5;
+        vec2 offset = texcoord0 - kCenter;
+        float offsetMagnitude = length(offset);
+        float whirlFactor = max(1.0 - (offsetMagnitude / kRadius), 0.0);
+        float whirlActual = v_fx0.z * whirlFactor * whirlFactor;
+        float sinWhirl = sin(whirlActual);
+        float cosWhirl = cos(whirlActual);
+        mat2 rotationMatrix = mat2(cosWhirl, -sinWhirl, sinWhirl, cosWhirl);
+        texcoord0 = rotationMatrix * offset + kCenter;
+    }
+    if (v_flags0.y > 0.5) {
+        vec2 vec = (texcoord0 - kCenter) / kCenter;
+        float vecLength = length(vec);
+        float r = pow(min(vecLength, 1.0), v_fx0.y) * max(1.0, vecLength);
+        vec2 unit = vec / vecLength;
+        texcoord0 = kCenter + r * unit * kCenter;
+    }
+    vec2 uv = v_uvRect.xy + texcoord0 * v_uvRect.zw;
+    uv = clamp(uv, v_uvRect.xy, v_uvRect.xy + v_uvRect.zw);
+    if (v_flags1.w > 0.5) gl_FragColor = texture2D(u_skinNearest, uv);
+    else gl_FragColor = texture2D(u_skin, uv);
+    if (v_flags0.x > 0.5 || v_flags1.y > 0.5) {
+        gl_FragColor.rgb = clamp(gl_FragColor.rgb / (gl_FragColor.a + epsilon), 0.0, 1.0);
+        if (v_flags0.x > 0.5) {
+            vec3 hsv = convertRGB2HSV(gl_FragColor.xyz);
+            const float minLightness = 0.11 / 2.0;
+            const float minSaturation = 0.09;
+            if (hsv.z < minLightness) hsv = vec3(0.0, 1.0, minLightness);
+            else if (hsv.y < minSaturation) hsv = vec3(0.0, minSaturation, hsv.z);
+            hsv.x = mod(hsv.x + v_fx0.x, 1.0);
+            if (hsv.x < 0.0) hsv.x += 1.0;
+            gl_FragColor.rgb = convertHSV2RGB(hsv);
+        }
+        if (v_flags1.y > 0.5) gl_FragColor.rgb = clamp(gl_FragColor.rgb + vec3(v_fx1.y), vec3(0), vec3(1));
+        gl_FragColor.rgb *= gl_FragColor.a + epsilon;
+    }
+    if (v_flags1.z > 0.5) gl_FragColor *= v_fx1.z;
+}`;
+
+const colorMatches = (a, b, offset = 0) => (
+    (a[0] & 0b11111000) === (b[offset + 0] & 0b11111000) &&
+    (a[1] & 0b11111000) === (b[offset + 1] & 0b11111000) &&
+    (a[2] & 0b11110000) === (b[offset + 2] & 0b11110000)
+);
+const maskMatches = (a, b) => (
+    a[3] > 0 &&
+    (a[0] & 0b11111100) === (b[0] & 0b11111100) &&
+    (a[1] & 0b11111100) === (b[1] & 0b11111100) &&
+    (a[2] & 0b11111100) === (b[2] & 0b11111100)
+);
+const parseColor = value => {
+    if (Array.isArray(value) || ArrayBuffer.isView(value)) return [value[0] || 0, value[1] || 0, value[2] || 0];
+    value = Number(value) || 0;
+    return [(value >>> 16) & 255, (value >>> 8) & 255, value & 255];
+};
+
+class Renderer {
+    constructor (canvas, {width = 480, height = 360, hq = false} = {}) {
+        this.canvas = canvas;
+        const gl = canvas.getContext('webgl2', {
+            alpha: true,
+            stencil: true,
+            antialias: false,
+            powerPreference: 'default'
+        });
+        if (!gl) throw new Error('WebGL2 is not available');
+        this.gl = gl;
+        this.stageWidth = width;
+        this.stageHeight = height;
+        this.hq = !!hq;
+        this.costumes = new CostumeStore(gl);
+        this.bubbles = new BubbleStore(gl);
+        this.projection = ortho(-width / 2, width / 2, -height / 2, height / 2, -1, 1);
+        this.drawStats = {drawCalls: 0, stamps: 0, lines: 0, totalDrawCalls: 0, totalStamps: 0, totalLines: 0};
+        this._affine = new Affine();
+        this._bounds = new Bounds();
+        this._queryStates = new Map();
+        this._position = [0, 0];
+        this._candidates = [];
+        this._union = new Bounds();
+        this._queryBox = new Bounds();
+        this._rawEffects = new Float64Array(7);
+        this._fx = new Float64Array(7);
+        this._color = new Uint8ClampedArray(4);
+        this._blend = new Uint8ClampedArray(4);
+        this._local = [0, 0];
+        this._uv = [0, 0, 1, 1];
+        this._stampOrtho = [0, 0, 0, 0];
+        this._stampViewport = [0, 0, 0, 0];
+        this._quadModel = new Float32Array(16);
+        this._quadUniforms = new Map();
+        this._programs = new Map();
+        this._initGL();
+        canvas.width = width;
+        canvas.height = height;
+        this.penQuality = 1;
+        this._createPenLayer(width, height);
+        this._setHQ(hq, true);
+    }
+
+    _initGL () {
+        const gl = this.gl;
+        gl.disable(gl.DEPTH_TEST);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        this.nearestSampler = gl.createSampler();
+        gl.samplerParameteri(this.nearestSampler, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.samplerParameteri(this.nearestSampler, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+
+        // Shared quad geometry, exactly matching scratch-render's position/texture-coordinate pairs.
+        const quad = new Float32Array([
+            -0.5, -0.5, 1, 0,
+            0.5, -0.5, 0, 0,
+            -0.5, 0.5, 1, 1,
+            -0.5, 0.5, 1, 1,
+            0.5, -0.5, 0, 0,
+            0.5, 0.5, 0, 1
+        ]);
+        this.quadBuffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
+
+        this.spriteVAO = gl.createVertexArray();
+        gl.bindVertexArray(this.spriteVAO);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
+        gl.enableVertexAttribArray(1);
+        gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
+
+        this.instanceVAO = gl.createVertexArray();
+        gl.bindVertexArray(this.instanceVAO);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
+        gl.enableVertexAttribArray(1);
+        gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
+        this.instanceData = new Float32Array(INSTANCE_CAPACITY * INSTANCE_STRIDE);
+        this.instanceBuffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, this.instanceData.byteLength, gl.DYNAMIC_DRAW);
+        const stride = INSTANCE_STRIDE * 4;
+        const attr = (location, size, offset) => {
+            gl.enableVertexAttribArray(location);
+            gl.vertexAttribPointer(location, size, gl.FLOAT, false, stride, offset * 4);
+            gl.vertexAttribDivisor(location, 1);
+        };
+        attr(2, 4, 0);  // model m0,m1,m4,m5
+        attr(3, 2, 4);  // model m12,m13
+        attr(4, 4, 6);  // uv origin+size
+        attr(5, 4, 10); // color fisheye whirl pixelate
+        attr(6, 3, 14); // mosaic brightness ghost
+        attr(7, 4, 17); // effect bitmask, logical skin width/height, clip enable
+        attr(8, 4, 21); // stamp orthographic projection scaleX,transX,scaleY,transY
+        attr(9, 4, 25); // stamp viewport transform scaleX,transX,scaleY,transY
+        attr(10, 4, 32); // color,fisheye,whirl,pixelate active flags
+        attr(11, 4, 36); // mosaic,brightness,ghost,nearest active flags
+        gl.bindVertexArray(null);
+
+        // Pen line geometry and attributes.
+        this.lineProgram = createProgram(gl, ...spriteSources('line', 0), {
+            a_position: 0,
+            a_lineColor: 2,
+            a_lineThicknessAndLength: 3,
+            a_penPoints: 4
+        });
+        this.lineUniforms = uniformLocations(gl, this.lineProgram, ['u_stageSize', 'u_skin']);
+        this.lineVAO = gl.createVertexArray();
+        gl.bindVertexArray(this.lineVAO);
+        this.linePositionBuffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.linePositionBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([1, 0, 0, 0, 1, 1, 0, 1]), gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+        this.lineDataBuffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.lineDataBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, LINE_CAP_FLOATS * 4, gl.STREAM_DRAW);
+        gl.enableVertexAttribArray(2);
+        gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 40, 0);
+        gl.vertexAttribDivisor(2, 1);
+        gl.enableVertexAttribArray(3);
+        gl.vertexAttribPointer(3, 2, gl.FLOAT, false, 40, 16);
+        gl.vertexAttribDivisor(3, 1);
+        gl.enableVertexAttribArray(4);
+        gl.vertexAttribPointer(4, 4, gl.FLOAT, false, 40, 24);
+        gl.vertexAttribDivisor(4, 1);
+        gl.bindVertexArray(null);
+
+        this.instanceProgram = createProgram(gl, INSTANCED_VERT, INSTANCED_FRAG, {
+            a_position: 0,
+            a_texCoord: 1,
+            a_modelA: 2,
+            a_modelB: 3,
+            a_uvRect: 4,
+            a_fx0: 5,
+            a_fx1: 6,
+            a_misc: 7,
+            a_ortho: 8,
+            a_viewport: 9,
+            a_flags0: 10,
+            a_flags1: 11
+        });
+        this.instanceUniforms = uniformLocations(gl, this.instanceProgram, ['u_projectionMatrix', 'u_skin', 'u_skinNearest']);
+        this.lineScaleData = new Float32Array(LINE_CAP_FLOATS);
+    }
+
+    _spriteProgram (mode = 'default', effects = 0) {
+        const key = `${mode}:${effects}`;
+        let program = this._programs.get(key);
+        if (!program) {
+            program = createProgram(this.gl, ...spriteSources(mode, effects), {a_position: 0, a_texCoord: 1});
+            this._programs.set(key, program);
+        }
+        return program;
+    }
+
+    _createPenLayer (width, height) {
+        const gl = this.gl;
+        if (this.penTexture) gl.deleteTexture(this.penTexture);
+        if (this.penFramebuffer) gl.deleteFramebuffer(this.penFramebuffer);
+        this.penWidth = Math.max(1, Math.round(width));
+        this.penHeight = Math.max(1, Math.round(height));
+        this.penTexture = createTexture(gl, this.penWidth, this.penHeight, gl.NEAREST);
+        this.penFramebuffer = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFramebuffer);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.penTexture, 0);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        this.penSilhouette = new Silhouette();
+        this.penPixels = new Uint8ClampedArray(this.penWidth * this.penHeight * 4);
+        this.penSilDirty = true;
+    }
+
+    _copyOldPenTexture (oldTexture) {
+        // Preserve the previous pen image exactly like TurboWarp does when render quality changes.
+        const gl = this.gl;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFramebuffer);
+        gl.viewport(0, 0, this.penWidth, this.penHeight);
+        const program = this._spriteProgram('default', 0);
+        gl.useProgram(program);
+        gl.bindVertexArray(this.spriteVAO);
+        const locations = uniformLocations(this.gl, program, ['u_projectionMatrix', 'u_modelMatrix', 'u_skin', 'u_skinSize']);
+        const projection = ortho(this.penWidth / 2, this.penWidth / -2, this.penHeight / -2, this.penHeight / 2, -1, 1, new Float32Array(16));
+        const model = new Float32Array(16);
+        model[0] = this.penWidth; model[5] = this.penHeight; model[10] = 1; model[15] = 1;
+        gl.uniformMatrix4fv(locations.u_projectionMatrix, false, projection);
+        gl.uniformMatrix4fv(locations.u_modelMatrix, false, model);
+        gl.uniform2f(locations.u_skinSize, this.penWidth, this.penHeight);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, oldTexture);
+        setTextureFilter(gl, oldTexture, true);
+        gl.uniform1i(locations.u_skin, 0);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        gl.bindVertexArray(null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+
+    _setHQ (hq, initial = false) {
+        const oldTexture = this.penTexture;
+        const oldFramebuffer = this.penFramebuffer;
+        const oldQuality = this.penQuality;
+        this.hq = !!hq;
+        const quality = this.hq ? this.canvas.width / this.stageWidth : 1;
+        if (!initial && quality === oldQuality) return;
+        this.penQuality = quality;
+        const width = Math.round(this.stageWidth * quality);
+        const height = Math.round(this.stageHeight * quality);
+        if (!initial && oldTexture && (width !== this.penWidth || height !== this.penHeight)) {
+            this.penTexture = null;
+            this.penFramebuffer = null;
+            this._createPenLayer(width, height);
+            this._copyOldPenTexture(oldTexture);
+            this.gl.deleteTexture(oldTexture);
+            this.gl.deleteFramebuffer(oldFramebuffer);
+        } else if (initial) {
+            this._createPenLayer(width, height);
+        }
+    }
+
+    async addCostume (globalId, data) {
+        return this.costumes.addCostume(globalId, data);
+    }
+
+    // Forget the previous project: its textures, bubbles and pen marks.
+    reset (width = this.stageWidth, height = this.stageHeight) {
+        this.costumes.dispose();
+        this.bubbles.dispose();
+        this.costumes = new CostumeStore(this.gl);
+        this.bubbles = new BubbleStore(this.gl);
+        this._queryStates.clear();
+        this._candidates.length = 0;
+        this._viewsBuffer = this._views = null;
+        this.setStageSize(width, height);
+        this._createPenLayer(Math.round(width * this.penQuality), Math.round(height * this.penQuality));
+    }
+
+    setStageSize (width, height) {
+        if (width === this.stageWidth && height === this.stageHeight) return;
+        this.stageWidth = width;
+        this.stageHeight = height;
+        this.projection = ortho(-width / 2, width / 2, -height / 2, height / 2, -1, 1);
+        this._createPenLayer(Math.round(width * this.penQuality), Math.round(height * this.penQuality));
+    }
+
+    resize (width, height) {
+        const ratio = window.devicePixelRatio || 1;
+        const newWidth = Math.round(width * ratio);
+        const newHeight = Math.round(height * ratio);
+        if (this.canvas.width !== newWidth || this.canvas.height !== newHeight) {
+            this.canvas.width = newWidth;
+            this.canvas.height = newHeight;
+        }
+        this._setHQ(this.hq);
+    }
+
+    setHQ (hq) {
+        this._setHQ(hq);
+    }
+
+    setBubble (targetPtr, text, isThink) {
+        this.bubbles.setBubble(targetPtr, text, isThink);
+    }
+
+    _memoryViews (memory) {
+        const buffer = memory.buffer;
+        if (this._viewsBuffer === buffer) return this._views;
+        const views = {
+            buffer,
+            u8: new Uint8Array(buffer),
+            i32: new Int32Array(buffer),
+            u32: new Uint32Array(buffer),
+            f32: new Float32Array(buffer),
+            f64: new Float64Array(buffer)
+        };
+        this._viewsBuffer = buffer;
+        this._views = views;
+        return views;
+    }
+
+    _consumePen (memory, cmdPtr) {
+        const v = this._memoryViews(memory);
+        const ci = cmdPtr >> 2;
+        const linesPtr = v.u32[ci];
+        const stampsPtr = v.u32[(ci + 3)];
+        const runsPtr = v.u32[(ci + 6)];
+        const runCount = v.u32[(ci + 7)];
+        if (!runCount && !v.i32[(ci + 9)]) return;
+        const gl = this.gl;
+        if (v.i32[(ci + 9)]) {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFramebuffer);
+            gl.viewport(0, 0, this.penWidth, this.penHeight);
+            gl.clearColor(0, 0, 0, 0);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            this.penSilDirty = true;
+        }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFramebuffer);
+        gl.viewport(0, 0, this.penWidth, this.penHeight);
+        let hasLines = false;
+        for (let r = 0; r < runCount; r++) {
+            const ri = (runsPtr + r * 12) >> 2;
+            if (v.u32[ri] === 0 && v.u32[ri + 2]) {
+                hasLines = true;
+                break;
+            }
+        }
+        if (hasLines) this._uploadLines(v, linesPtr, v.u32[(ci + 1)]);
+        for (let r = 0; r < runCount; r++) {
+            const ri = (runsPtr + r * 12) >> 2;
+            const kind = v.u32[ri];
+            const first = v.u32[ri + 1];
+            const count = v.u32[ri + 2];
+            if (!count) continue;
+            if (kind === 0) this._drawLines(first, count);
+            else this._drawStamps(v, stampsPtr, first, count);
+        }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+
+    flushPen (memory, cmdPtr) {
+        this._consumePen(memory, cmdPtr);
+    }
+
+    _uploadLines (v, linesPtr, lineCount) {
+        if (!lineCount) return;
+        const gl = this.gl;
+        const floats = lineCount * FLOATS_PER_LINE;
+        if (!this.lineCapacityFloats || this.lineCapacityFloats < floats) {
+            let capacity = Math.max(LINE_CAP_FLOATS, this.lineCapacityFloats || 0);
+            while (capacity < floats) capacity *= 2;
+            this.lineCapacityFloats = capacity;
+            this.lineScaleData = new Float32Array(capacity);
+        }
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.lineDataBuffer);
+        // Orphan the backing store once per frame. Without this, uploading the next
+        // frame can wait for the previous frame's instanced line draws on Metal.
+        gl.bufferData(gl.ARRAY_BUFFER, this.lineCapacityFloats * 4, gl.STREAM_DRAW);
+        const byteOffset = linesPtr;
+        if (this.penQuality === 1) {
+            gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(v.buffer, byteOffset, floats));
+        } else {
+            const source = new Float32Array(v.buffer, byteOffset, floats);
+            const scaled = this.lineScaleData;
+            const q = this.penQuality;
+            for (let i = 0; i < floats; i += FLOATS_PER_LINE) {
+                scaled[i] = source[i]; scaled[i + 1] = source[i + 1]; scaled[i + 2] = source[i + 2]; scaled[i + 3] = source[i + 3];
+                scaled[i + 4] = source[i + 4] * q;
+                scaled[i + 5] = source[i + 5] * q;
+                scaled[i + 6] = source[i + 6] * q;
+                scaled[i + 7] = source[i + 7] * q;
+                scaled[i + 8] = source[i + 8] * q;
+                scaled[i + 9] = source[i + 9] * q;
+            }
+            gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(scaled.buffer, 0, floats));
+        }
+    }
+
+    _drawLines (first, count) {
+        const gl = this.gl;
+        gl.useProgram(this.lineProgram);
+        gl.uniform2f(this.lineUniforms.u_stageSize, this.penWidth, this.penHeight);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.penTexture);
+        gl.uniform1i(this.lineUniforms.u_skin, 0);
+        gl.bindVertexArray(this.lineVAO);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.lineDataBuffer);
+        const byteOffset = first * FLOATS_PER_LINE * 4;
+        gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 40, byteOffset);
+        gl.vertexAttribPointer(3, 2, gl.FLOAT, false, 40, byteOffset + 16);
+        gl.vertexAttribPointer(4, 4, gl.FLOAT, false, 40, byteOffset + 24);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+        gl.bindVertexArray(null);
+        this.drawStats.drawCalls++;
+        this.drawStats.lines += count;
+        this.penSilDirty = true;
+    }
+
+    _targetState (v, ptr, out = {}) {
+        const fi = ptr >> 3;
+        const ii = ptr >> 2;
+        out.x = v.f64[fi];
+        out.y = v.f64[fi + 1];
+        out.direction = v.f64[fi + 2];
+        out.size = v.f64[fi + 3];
+        for (let e = 0; e < 7; e++) out.rawEffects[e] = v.f64[fi + 5 + e];
+        out.costumeIndex = v.i32[ii + 24];
+        out.visible = !!v.i32[ii + 25];
+        out.rotationStyle = v.i32[ii + 27];
+        out.spriteIndex = v.i32[ii + 28];
+        out.isStage = !!v.i32[ii + 31];
+        out.costumeBase = v.i32[ii + 47];
+        out.costumeCount = v.i32[ii + 48];
+        out.globalCostume = out.costumeBase + out.costumeIndex;
+        return out;
+    }
+
+    _newTargetState () {
+        return {rawEffects: new Float64Array(7), fx: new Float64Array(7), affine: new Affine(), bounds: new Bounds()};
+    }
+
+    _prepareCostumeState (state, costume, fbScaleX = 1, fbScaleY = 1) {
+        let direction = state.direction;
+        let sx = state.size, sy = state.size;
+        if (state.rotationStyle === 2) direction = 90;
+        else if (state.rotationStyle === 1) {
+            direction = 90;
+            sx = (state.direction < 0 ? -1 : 1) * state.size;
+        }
+        state.renderDirection = direction;
+        state.scaleX = sx;
+        state.scaleY = sy;
+        state.mask = effectMask(state.rawEffects);
+        convertEffects(state.rawEffects, state.fx);
+        state.drawableScaleX = sx * fbScaleX;
+        state.drawableScaleY = sy * fbScaleY;
+        computeDrawableAffine(
+            state.affine, state.x, state.y, direction, sx, sy,
+            costume.width, costume.height, costume.centerX, costume.centerY, this.hq
+        );
+        aabbFromAffine(state.affine, state.bounds);
+        state.variant = this.costumes.variantFor(costume, state.drawableScaleX, state.drawableScaleY);
+        state.nearest = this.costumes.useNearest(costume, state.drawableScaleX, state.drawableScaleY, direction, state.mask);
+        return state;
+    }
+
+    _writeInstance (offset, affine, uv, fx, mask, skinW, skinH, clip, orthoData, viewport) {
+        const d = this.instanceData;
+        d[offset] = affine.m0; d[offset + 1] = affine.m1; d[offset + 2] = affine.m4; d[offset + 3] = affine.m5;
+        d[offset + 4] = affine.m12; d[offset + 5] = affine.m13;
+        d[offset + 6] = uv[0]; d[offset + 7] = uv[1]; d[offset + 8] = uv[2]; d[offset + 9] = uv[3];
+        d[offset + 10] = fx[0]; d[offset + 11] = fx[1]; d[offset + 12] = fx[2]; d[offset + 13] = fx[3];
+        d[offset + 14] = fx[4]; d[offset + 15] = fx[5]; d[offset + 16] = fx[6];
+        d[offset + 17] = mask;
+        d[offset + 18] = skinW; d[offset + 19] = skinH;
+        d[offset + 20] = clip ? 1 : 0;
+        if (orthoData) {
+            d[offset + 21] = orthoData[0]; d[offset + 22] = orthoData[1]; d[offset + 23] = orthoData[2]; d[offset + 24] = orthoData[3];
+        } else {
+            d[offset + 21] = 1; d[offset + 22] = 0; d[offset + 23] = 1; d[offset + 24] = 0;
+        }
+        if (viewport) {
+            d[offset + 25] = viewport[0]; d[offset + 26] = viewport[1]; d[offset + 27] = viewport[2]; d[offset + 28] = viewport[3];
+        } else {
+            d[offset + 25] = 1; d[offset + 26] = 0; d[offset + 27] = 1; d[offset + 28] = 0;
+        }
+        for (let bit = 0; bit < 7; bit++) d[offset + 32 + bit] = (mask & (1 << bit)) ? 1 : 0;
+        d[offset + 39] = (mask & 128) ? 1 : 0;
+    }
+
+    _uvForVariant (variant) {
+        const uv = this._uv;
+        const entry = variant.entry;
+        if (!entry) {
+            uv[0] = 0; uv[1] = 0; uv[2] = 1; uv[3] = 1;
+        } else {
+            uv[0] = entry.u0; uv[1] = entry.v0;
+            uv[2] = entry.u1 - entry.u0; uv[3] = entry.v1 - entry.v0;
+        }
+        return uv;
+    }
+
+    _flushInstances (count, texture, nearest, projection, textureWidth = 1024, textureHeight = 1024) {
+        if (!count) return;
+        const gl = this.gl;
+        gl.useProgram(this.instanceProgram);
+        gl.uniformMatrix4fv(this.instanceUniforms.u_projectionMatrix, false, projection);
+        gl.uniform1i(this.instanceUniforms.u_skin, 0);
+        gl.uniform1i(this.instanceUniforms.u_skinNearest, 1);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.bindSampler(1, this.nearestSampler);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindVertexArray(this.instanceVAO);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, this.instanceData.byteLength, gl.DYNAMIC_DRAW);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(this.instanceData.buffer, 0, count * INSTANCE_STRIDE));
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
+        gl.bindVertexArray(null);
+        this.drawStats.drawCalls++;
+    }
+
+    _drawStamps (v, stampsPtr, first, count) {
+        const state = this._stampState || (this._stampState = this._newTargetState());
+        const q = this.penQuality;
+        let batch = 0, batchTexture = null, batchTexW = 1024, batchTexH = 1024;
+        const flush = () => {
+            if (batch) this._flushInstances(batch, batchTexture, false, IDENTITY4, batchTexW, batchTexH);
+            batch = 0;
+        };
+        for (let i = 0; i < count; i++) {
+            const baseF = (stampsPtr >> 2) + (first + i) * 16;
+            const gid = Math.round(v.f32[baseF]);
+            const costume = this.costumes.costumes[gid];
+            if (!costume) continue;
+            state.x = v.f32[baseF + 1];
+            state.y = v.f32[baseF + 2];
+            state.direction = v.f32[baseF + 3];
+            state.size = v.f32[baseF + 4];
+            state.rotationStyle = v.f32[baseF + 5] | 0;
+            for (let e = 0; e < 7; e++) state.rawEffects[e] = v.f32[baseF + 6 + e];
+            this._prepareCostumeState(state, costume, q, q);
+            if (!state.variant) continue;
+            const bounds = state.bounds;
+            // Clamp in Scratch space, snap in device space, then return to Scratch space exactly like penStamp.
+            bounds.clamp(-this.stageWidth / 2, this.stageWidth / 2, -this.stageHeight / 2, this.stageHeight / 2);
+            const left = Math.floor(bounds.left * q) / q;
+            const right = Math.ceil(bounds.right * q) / q;
+            const bottom = Math.floor(bounds.bottom * q) / q;
+            const top = Math.ceil(bounds.top * q) / q;
+            if (right - left === 0 || top - bottom === 0) continue;
+            // Compose two transforms into the model matrix: first the stamp-specific orthographic
+            // projection, then the small viewport's transform into full-framebuffer NDC.
+            const deviceLeft = Math.floor(bounds.left * q);
+            const deviceRight = Math.ceil(bounds.right * q);
+            const deviceBottom = Math.floor(bounds.bottom * q);
+            const deviceTop = Math.ceil(bounds.top * q);
+            const leftS = deviceLeft / q;
+            const rightS = deviceRight / q;
+            const bottomS = deviceBottom / q;
+            const topS = deviceTop / q;
+            const sx = 2 / (rightS - leftS);
+            const tx = (rightS + leftS) / (leftS - rightS);
+            // scratch-render deliberately passes top as bottom and bottom as top for this query framebuffer.
+            const sy = 2 / (bottomS - topS);
+            const ty = (bottomS + topS) / (topS - bottomS);
+            const viewX = (this.stageWidth * 0.5 * q) + deviceLeft;
+            const viewY = (this.stageHeight * 0.5 * q) - deviceTop;
+            const viewW = deviceRight - deviceLeft;
+            const viewH = deviceTop - deviceBottom;
+            const vx = viewW / this.penWidth;
+            const txv = ((2 * viewX + viewW) / this.penWidth) - 1;
+            const vy = viewH / this.penHeight;
+            const tyv = ((2 * viewY + viewH) / this.penHeight) - 1;
+            const a = state.affine;
+            const texture = state.variant.texture;
+            if (batch && texture !== batchTexture) flush();
+            batchTexture = texture;
+            batchTexW = state.variant.entry ? state.variant.entry.page.size : state.variant.width;
+            batchTexH = state.variant.entry ? state.variant.entry.page.size : state.variant.height;
+            const orthoData = this._stampOrtho;
+            orthoData[0] = sx; orthoData[1] = tx; orthoData[2] = sy; orthoData[3] = ty;
+            const viewport = this._stampViewport;
+            viewport[0] = vx; viewport[1] = txv; viewport[2] = vy; viewport[3] = tyv;
+            this._writeInstance(batch * INSTANCE_STRIDE, a, this._uvForVariant(state.variant), state.fx, state.mask | (state.nearest ? 128 : 0),
+                costume.width, costume.height, true, orthoData, viewport);
+            batch++;
+            this.drawStats.stamps++;
+            if (batch >= INSTANCE_CAPACITY) flush();
+        }
+        flush();
+        if (count) this.penSilDirty = true;
+    }
+
+    _drawQuad (texture, width, height, centerX, centerY, x, y, scaleX, scaleY, nearest = true) {
+        const gl = this.gl;
+        const program = this._spriteProgram('default', 0);
+        let locations = this._quadUniforms.get(program);
+        if (!locations) {
+            locations = uniformLocations(gl, program, ['u_projectionMatrix', 'u_modelMatrix', 'u_skin', 'u_skinSize']);
+            this._quadUniforms.set(program, locations);
+        }
+        const affine = this._affine;
+        computeDrawableAffine(affine, x, y, 90, scaleX, scaleY, width, height, centerX, centerY, true);
+        const model = this._quadModel;
+        model[0] = affine.m0; model[1] = affine.m1; model[4] = affine.m4; model[5] = affine.m5;
+        model[2] = 0; model[3] = 0; model[6] = 0; model[7] = 0;
+        model[8] = 0; model[9] = 0; model[10] = 1; model[11] = 0;
+        model[12] = affine.m12; model[13] = affine.m13; model[14] = 0; model[15] = 1;
+        gl.useProgram(program);
+        gl.uniformMatrix4fv(locations.u_projectionMatrix, false, this.projection);
+        gl.uniformMatrix4fv(locations.u_modelMatrix, false, model);
+        gl.uniform2f(locations.u_skinSize, width, height);
+        gl.activeTexture(gl.TEXTURE0);
+        setTextureFilter(gl, texture, nearest);
+        gl.uniform1i(locations.u_skin, 0);
+        gl.bindVertexArray(this.spriteVAO);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        gl.bindVertexArray(null);
+        this.drawStats.drawCalls++;
+    }
+
+    drawFrame (memory, cmdPtr, targetPtrs) {
+        this.drawStats.drawCalls = 0;
+        this.drawStats.stamps = 0;
+        this.drawStats.lines = 0;
+        this._consumePen(memory, cmdPtr);
+        const gl = this.gl;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+        gl.clearColor(BG[0] * BG[3], BG[1] * BG[3], BG[2] * BG[3], BG[3]);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+
+        const v = this._memoryViews(memory);
+        const fbScaleX = this.canvas.width / this.stageWidth;
+        const fbScaleY = this.canvas.height / this.stageHeight;
+        let batch = 0, batchTexture = null, batchTexW = 1024, batchTexH = 1024;
+        const flush = () => {
+            if (batch) this._flushInstances(batch, batchTexture, false, this.projection, batchTexW, batchTexH);
+            batch = 0;
+        };
+        const states = this._targetStates || (this._targetStates = []);
+        const noClip = null;
+        let stageDrawn = false;
+        for (let i = 0; i < targetPtrs.length; i++) {
+            const ptr = targetPtrs[i];
+            const state = states[i] || (states[i] = this._newTargetState());
+            this._targetState(v, ptr, state);
+            const costume = this.costumes.costumes[state.globalCostume];
+            if (!costume) continue;
+            if (!state.visible && !state.isStage) continue;
+            this._prepareCostumeState(state, costume, fbScaleX, fbScaleY);
+            if (!state.variant) continue;
+            if (state.isStage && !stageDrawn) {
+                flush();
+                // The stage belongs below the pen layer, so draw already-collected lower items first,
+                // then the stage, then pen, then continue batching sprites.
+                this._writeInstance(0, state.affine, this._uvForVariant(state.variant), state.fx, state.mask | (state.nearest ? 128 : 0),
+                    costume.width, costume.height, noClip);
+                this._flushInstances(1, state.variant.texture, false, this.projection, state.variant.entry ? state.variant.entry.page.size : state.variant.width, state.variant.entry ? state.variant.entry.page.size : state.variant.height);
+                this._drawQuad(this.penTexture, this.stageWidth, this.stageHeight, this.stageWidth / 2, this.stageHeight / 2,
+                    0, 0, 100, 100, fbScaleX >= 1 && fbScaleY >= 1);
+                stageDrawn = true;
+                continue;
+            }
+            if (!stageDrawn && i === 0) {
+                // Defensive fallback for malformed input without a stage first: pen still stays behind sprites.
+                this._drawQuad(this.penTexture, this.stageWidth, this.stageHeight, this.stageWidth / 2, this.stageHeight / 2,
+                    0, 0, 100, 100, fbScaleX >= 1 && fbScaleY >= 1);
+                stageDrawn = true;
+            }
+            const a = state.affine;
+            const texture = state.variant.texture;
+            if (batch && texture !== batchTexture) flush();
+            batchTexture = texture;
+            batchTexW = state.variant.entry ? state.variant.entry.page.size : state.variant.width;
+            batchTexH = state.variant.entry ? state.variant.entry.page.size : state.variant.height;
+            this._writeInstance(batch * INSTANCE_STRIDE, state.affine, this._uvForVariant(state.variant), state.fx, state.mask | (state.nearest ? 128 : 0),
+                costume.width, costume.height, noClip);
+            batch++;
+            if (batch >= INSTANCE_CAPACITY) flush();
+        }
+        flush();
+        if (!stageDrawn) {
+            this._drawQuad(this.penTexture, this.stageWidth, this.stageHeight, this.stageWidth / 2, this.stageHeight / 2,
+                0, 0, 100, 100, fbScaleX >= 1 && fbScaleY >= 1);
+        }
+        this._drawBubbles(v, targetPtrs, fbScaleX, fbScaleY);
+        this.drawStats.totalDrawCalls += this.drawStats.drawCalls;
+        this.drawStats.totalStamps += this.drawStats.stamps;
+        this.drawStats.totalLines += this.drawStats.lines;
+    }
+
+    _drawBubbles (v, targetPtrs, fbScaleX, fbScaleY) {
+        if (!this.bubbles.bubbles.size) return;
+        const state = this._bubbleTargetState || (this._bubbleTargetState = this._newTargetState());
+        for (const ptr of targetPtrs) {
+            if (!this.bubbles.bubbles.has(ptr)) continue;
+            this._targetState(v, ptr, state);
+            if (!state.visible) continue;
+            const costume = this.costumes.costumes[state.globalCostume];
+            const bounds = state.bounds;
+            if (costume) {
+                this._prepareCostumeState(state, costume, fbScaleX, fbScaleY);
+                // Bubble placement uses only the top 8 Scratch pixels of the target.
+                const a = state.affine;
+                const xs = [], ys = [];
+                for (const px of [-0.5, 0.5]) for (const py of [-0.5, 0.5]) {
+                    xs.push(a.transformX(px, py));
+                    ys.push(a.transformY(px, py));
+                }
+                const maxY = Math.max(...ys);
+                let left = Infinity, right = -Infinity, bottom = -Infinity;
+                for (let i = 0; i < 4; i++) {
+                    if (ys[i] > maxY - 8) {
+                        left = Math.min(left, xs[i]); right = Math.max(right, xs[i]); bottom = Math.max(bottom, ys[i]);
+                    }
+                }
+                bounds.left = left; bounds.right = right; bounds.bottom = bottom; bounds.top = maxY;
+            } else {
+                bounds.left = state.x; bounds.right = state.x; bounds.bottom = state.y; bounds.top = state.y;
+            }
+            const layout = this.bubbles.layout(ptr, bounds, this.stageWidth, this.stageHeight);
+            if (!layout) continue;
+            const scale = Math.max(fbScaleX, fbScaleY) * 100;
+            const texture = this.bubbles.textureFor(ptr, scale);
+            if (texture) this._drawQuad(texture, layout.width, layout.height, 0, 0, layout.x, layout.y, 100, 100, true);
+        }
+    }
+
+    finish () {
+        const gl = this.gl;
+        const pixel = this._finishPixel || (this._finishPixel = new Uint8Array(4));
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    }
+
+    screenshot () {
+        return this.canvas.toDataURL('image/png');
+    }
+
+    _updatePenSilhouette () {
+        if (!this.penSilDirty) return;
+        const gl = this.gl;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFramebuffer);
+        gl.readPixels(0, 0, this.penWidth, this.penHeight, gl.RGBA, gl.UNSIGNED_BYTE, this.penPixels);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        this.penSilhouette.updatePixels(this.penWidth, this.penHeight, this.penPixels, true);
+        this.penSilDirty = false;
+    }
+
+    // The result array is reused by the next call.
+    _localPosition (state, x, y) {
+        const a = state.affine, out = this._position;
+        let lx = Math.fround(0.5 - a.inverseX(x, y));
+        let ly = Math.fround(a.inverseY(x, y) + 0.5);
+        if (Math.abs(lx) < 1e-6) lx = 0;
+        if (Math.abs(ly) < 1e-6) ly = 0;
+        if (state.mask !== 0 && lx >= 0 && lx < 1 && ly >= 0 && ly < 1) {
+            transformPoint(state.fx, state.mask, state.costume.width, state.costume.height, lx, ly, this._local);
+            lx = Math.fround(this._local[0]); ly = Math.fround(this._local[1]);
+        }
+        out[0] = lx; out[1] = ly;
+        return out;
+    }
+
+    _touchingCostume (state, x, y) {
+        const local = this._localPosition(state, x, y);
+        const silhouette = state.silhouette;
+        if (!silhouette) return false;
+        const vec = local;
+        return state.nearestCPU ? silhouette.isTouchingNearest(vec) : silhouette.isTouchingLinear(vec);
+    }
+
+    _sampleCostume (state, x, y, dst, mask = state.mask) {
+        const local = this._localPosition(state, x, y);
+        if (local[0] < 0 || local[1] < 0 || local[0] > 1 || local[1] > 1) return dst.fill(0);
+        const silhouette = state.silhouette;
+        if (!silhouette) return dst.fill(0);
+        silhouette.colorAtNearest(local, dst);
+        if (!mask) return dst;
+        return transformColor(state.fx, mask, dst);
+    }
+
+    // Projects read images by asking "touching color" for every pixel, so states are kept and only
+    // what changed since the last question is recomputed.
+    _prepareQueryTarget (v, ptr) {
+        let state = this._queryStates.get(ptr);
+        if (!state) {
+            state = this._newTargetState();
+            state.costume = null;
+            state.snapped = new Bounds();
+            this._queryStates.set(ptr, state);
+        }
+        const f = v.f64, n = v.i32, fi = ptr >> 3, ii = ptr >> 2, e = state.rawEffects;
+        const costume = this.costumes.costumes[n[ii + 47] + n[ii + 24]];
+        if (costume && state.costume === costume && state.direction === f[fi + 2] && state.size === f[fi + 3] &&
+            state.rotationStyle === n[ii + 27] && state.stageHQ === this.hq &&
+            e[0] === f[fi + 5] && e[1] === f[fi + 6] && e[2] === f[fi + 7] && e[3] === f[fi + 8] &&
+            e[4] === f[fi + 9] && e[5] === f[fi + 10] && e[6] === f[fi + 11]) {
+            state.visible = !!n[ii + 25];
+            const x = f[fi], y = f[fi + 1];
+            if (state.x !== x || state.y !== y) {
+                state.x = x; state.y = y;
+                moveDrawableAffine(state.affine, x, y, this.hq);
+                aabbFromAffine(state.affine, state.bounds);
+                state.snapped.copy(state.bounds).snapToInt();
+            }
+            // Once this scale has its own texture, only a larger one elsewhere can change the silhouette.
+            if (!state.settled || state.silhouetteScale !== costume.largestMIPScale) this._querySilhouette(state, costume);
+            return state;
+        }
+        this._targetState(v, ptr, state);
+        state.costume = costume;
+        if (!costume) return state;
+        state.stageHQ = this.hq;
+        this._prepareCostumeState(state, costume, 1, 1);
+        state.nearestCPU = this.costumes.useNearest(costume, state.size, state.size, state.renderDirection, state.mask);
+        state.snapped.copy(state.bounds).snapToInt();
+        this._querySilhouette(state, costume);
+        return state;
+    }
+
+    _querySilhouette (state, costume) {
+        state.silhouette = this.costumes.silhouetteFor(costume, state.size, state.size);
+        state.silhouetteScale = costume.largestMIPScale;
+        state.settled = costume.type === 'bitmap' || costume.imageLoaded;
+    }
+
+    _queryBounds (state) {
+        const b = this._queryBox.copy(state.bounds);
+        b.clamp(-this.stageWidth / 2, this.stageWidth / 2, -this.stageHeight / 2, this.stageHeight / 2);
+        b.snapToInt();
+        if (!b.width || !b.height) return null;
+        return b;
+    }
+
+    touchingTargets (memory, targetPtr, otherPtrs) {
+        const v = this._memoryViews(memory);
+        const target = this._prepareQueryTarget(v, targetPtr);
+        if (!target.visible || !target.costume) return false;
+        const tb = this._queryBounds(target);
+        if (!tb) return false;
+        const candidates = [];
+        for (const ptr of otherPtrs) {
+            if (ptr === targetPtr || !v.i32[(ptr >> 2) + 25]) continue;
+            const c = this._prepareQueryTarget(v, ptr);
+            if (!c.costume) continue;
+            if (tb.intersects(c.snapped)) candidates.push({state: c, bounds: c.snapped});
+        }
+        if (!candidates.length) return false;
+        for (let x = Math.floor(tb.left); x <= tb.right; x++) {
+            for (let y = Math.floor(tb.bottom); y <= tb.top; y++) {
+                if (!this._touchingCostume(target, x, y)) continue;
+                for (const c of candidates) if (this._touchingCostume(c.state, x, y)) return true;
+            }
+        }
+        return false;
+    }
+
+    // The box around the visible part of a sprite, or null without a costume.
+    touchBounds (memory, targetPtr) {
+        const target = this._prepareQueryTarget(this._memoryViews(memory), targetPtr);
+        return target.costume ? tightBounds(target, target.silhouette, new Bounds()) : null;
+    }
+
+    touchingEdge (memory, targetPtr) {
+        const b = this.touchBounds(memory, targetPtr);
+        if (!b) return false;
+        return b.left < -this.stageWidth / 2 || b.right > this.stageWidth / 2 ||
+            b.top > this.stageHeight / 2 || b.bottom < -this.stageHeight / 2;
+    }
+
+    touchingPoint (memory, targetPtr, x, y) {
+        const v = this._memoryViews(memory);
+        const target = this._prepareQueryTarget(v, targetPtr);
+        if (!target.costume) return false;
+        return this._touchingCostume(target, x, y);
+    }
+
+    pick (memory, x, y, targetPtrs) {
+        const v = this._memoryViews(memory);
+        for (let i = targetPtrs.length - 1; i >= 0; i--) {
+            const state = this._prepareQueryTarget(v, targetPtrs[i]);
+            if (!state.visible || !state.costume || state.fx[6] === 0) continue;
+            if (this._touchingCostume(state, x, y)) return i;
+        }
+        return -1;
+    }
+
+    touchingColor (memory, cmdPtr, targetPtr, targetPtrs, rgbInput, maskInput) {
+        if (cmdPtr) this._consumePen(memory, cmdPtr);
+        this._updatePenSilhouette();
+        const rgb = parseColor(rgbInput);
+        const maskRgb = maskInput === null || maskInput === undefined ? null : parseColor(maskInput);
+        const v = this._memoryViews(memory);
+        const target = this._prepareQueryTarget(v, targetPtr);
+        if (!target.costume) return false;
+        const tb = this._queryBounds(target);
+        if (!tb) return false;
+
+        // Topmost first, like scratch-render: sprites, then the pen layer just above the backdrop.
+        const candidates = this._candidates, union = this._union;
+        let count = 0;
+        const add = (state, bounds) => {
+            if (!tb.intersects(bounds)) return;
+            const c = candidates[count] ||= {state: null, bounds: new Bounds()};
+            c.bounds.copy(tb).intersection(bounds);
+            if (!c.bounds.width || !c.bounds.height) return;
+            c.state = state;
+            if (count++) union.union(c.bounds);
+            else union.copy(c.bounds);
+        };
+        for (let i = targetPtrs.length - 1; i >= 0; i--) {
+            if (i === 0) add(null, tb);
+            const ptr = targetPtrs[i];
+            if (ptr === targetPtr || !v.i32[(ptr >> 2) + 25]) continue;
+            const s = this._prepareQueryTarget(v, ptr);
+            if (s.costume) add(s, s.snapped);
+        }
+        const checkingBackground = colorMatches(rgb, [255, 255, 255], 0);
+        if (!checkingBackground && !count) return false;
+        const bounds = checkingBackground ? tb : union;
+        const color = this._color, blend = this._blend;
+        const effectMaskNoGhost = target.mask & ~(1 << 6);
+        for (let y = bounds.bottom; y <= bounds.top; y++) {
+            for (let x = bounds.left; x <= bounds.right; x++) {
+                const onTarget = maskRgb ?
+                    maskMatches(this._sampleCostume(target, x, y, color, effectMaskNoGhost), maskRgb) :
+                    this._touchingCostume(target, x, y);
+                if (!onTarget) continue;
+                // Composite candidates topmost-first over the white background.
+                color[0] = color[1] = color[2] = 0;
+                let alpha = 1;
+                for (let k = 0; k < count; k++) {
+                    if (alpha === 0) break;
+                    const c = candidates[k];
+                    if (x < c.bounds.left || x > c.bounds.right || y < c.bounds.bottom || y > c.bounds.top) continue;
+                    if (c.state) this._sampleCostume(c.state, x, y, blend);
+                    else this._penScratchColor(x, y, blend);
+                    color[0] += blend[0] * alpha;
+                    color[1] += blend[1] * alpha;
+                    color[2] += blend[2] * alpha;
+                    alpha *= 1 - (blend[3] / 255);
+                }
+                color[0] += 255 * alpha;
+                color[1] += 255 * alpha;
+                color[2] += 255 * alpha;
+                color[3] = 255 * (1 - alpha);
+                if (colorMatches(color, rgb, 0)) return true;
+            }
+        }
+        return false;
+    }
+
+    _penScratchColor (x, y, dst) {
+        // Pen skin occupies the full stage. Its texture coordinate orientation follows the same
+        // drawable transform as every other skin; high-quality pen only increases texel density.
+        const lx = x / (this.stageWidth / 2);
+        const ly = y / (this.stageHeight / 2);
+        const u = 0.5 + (lx / 2);
+        const v = 0.5 - (ly / 2);
+        this._position[0] = u; this._position[1] = v;
+        this.penSilhouette.colorAtNearest(this._position, dst);
+        return dst;
+    }
+
+    stats () {
+        return {
+            drawCalls: this.drawStats.drawCalls,
+            stamps: this.drawStats.stamps,
+            lines: this.drawStats.lines,
+            totalDrawCalls: this.drawStats.totalDrawCalls,
+            totalStamps: this.drawStats.totalStamps,
+            totalLines: this.drawStats.totalLines
+        };
+    }
+
+    dispose () {
+        const gl = this.gl;
+        this.costumes.dispose();
+        this.bubbles.dispose();
+        for (const program of this._programs.values()) gl.deleteProgram(program);
+        gl.deleteProgram(this.lineProgram);
+        gl.deleteProgram(this.instanceProgram);
+        gl.deleteSampler(this.nearestSampler);
+        gl.deleteTexture(this.penTexture);
+        gl.deleteFramebuffer(this.penFramebuffer);
+        gl.deleteBuffer(this.quadBuffer);
+        gl.deleteBuffer(this.instanceBuffer);
+        gl.deleteBuffer(this.linePositionBuffer);
+        gl.deleteBuffer(this.lineDataBuffer);
+        gl.deleteVertexArray(this.spriteVAO);
+        gl.deleteVertexArray(this.instanceVAO);
+        gl.deleteVertexArray(this.lineVAO);
+    }
+}
+
+export const createRenderer = (canvas, options) => new Renderer(canvas, options);
+export default createRenderer;

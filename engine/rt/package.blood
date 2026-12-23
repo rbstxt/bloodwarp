@@ -1,0 +1,5 @@
+Package {
+    name: "bwrt"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["rt_*", "blood_alloc"] }
+}

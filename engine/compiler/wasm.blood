@@ -1,0 +1,322 @@
+/// wasmの命令とモジュールを書き出す小道具
+namespace bwc
+
+pub fn leb(mut o: Vec<u8>, v0: u64) {
+    let v = v0
+    while v > 127 {
+        o.push((128 | (v & 127)).to_u8())
+        v = v >> 7
+    }
+    o.push(v.to_u8())
+}
+
+pub fn sleb(mut o: Vec<u8>, v0: i64) {
+    let v = v0
+    loop {
+        let x = (v & 127).to_u8()
+        v = v >> 7
+        if (v == 0 && (x & 64) == 0) || (v == -1 && (x & 64) != 0) {
+            o.push(x)
+            break
+        }
+        o.push(x | 128)
+    }
+}
+
+pub fn C.b(mut c: C, x: u8) { c.o.push(x) }
+pub fn C.u(mut c: C, v: u64) { leb(mut c.o, v) }
+
+/// 5バイト固定のLEB。後で書き換える
+pub fn leb5(mut o: Vec<u8>, v: u64, more: bool) {
+    for i in 0..4u64 { o.push((128 | ((v >> (i * 7)) & 127)).to_u8()) }
+    o.push(((v >> 28) & 127).to_u8() | (if more { 128 } else { 0 }))
+}
+
+pub fn patch5(mut o: Vec<u8>, at: u64, v: u64) { for i in 0..5u64 { o[at + i] = (o[at + i] & 128) | ((v >> (i * 7)) & 127).to_u8() } }
+
+pub fn read5(o: Vec<u8>, at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..5u64 { v |= (o[at + i].to_u64() & 127) << (i * 7) }
+    v
+}
+
+pub fn C.i32(mut c: C, v: i64) {
+    c.o.push(0x41)
+    sleb(mut c.o, v)
+}
+
+/// 静的イメージ内の番地
+pub fn C.addr(mut c: C, v: u64) {
+    c.o.push(0x41)
+    c.rel.push(c.o.len())
+    leb5(mut c.o, v, false)
+}
+
+pub fn C.i64(mut c: C, v: u64) {
+    c.o.push(0x42)
+    if v >= TAG_STR {
+        // 下位35ビット(番地)を5バイトで置き、残りを続ける
+        c.rel.push(c.o.len())
+        leb5(mut c.o, v & 0x7_FFFF_FFFF, true)
+        sleb(mut c.o, signed(v) >> 35)
+    } else {
+        sleb(mut c.o, signed(v))
+    }
+}
+
+@overflow(wrap)
+fn signed(v: u64) -> i64 { if v < 0x8000_0000_0000_0000 { v.to_i64() } else { -((~v).to_i64()) - 1 } }
+
+pub fn C.f64(mut c: C, v: f64) {
+    c.o.push(0x44)
+    c.o.push_u64_le(v.to_bits())
+}
+
+pub fn C.get_(mut c: C, l: u64) {
+    c.o.push(0x20)
+    c.u(l)
+}
+pub fn C.set_(mut c: C, l: u64) {
+    c.o.push(0x21)
+    c.u(l)
+}
+pub fn C.tee_(mut c: C, l: u64) {
+    c.o.push(0x22)
+    c.u(l)
+}
+pub fn C.call_(mut c: C, f: u64) {
+    c.o.push(0x10)
+    c.u(f)
+}
+
+/// メモリ命令
+pub fn C.mem(mut c: C, op: u8, off: u64) {
+    c.o.push(op)
+    c.o.push(if op == I32LD || op == I32ST || op == I32LD8 { if op == I32LD8 { 0 } else { 2 } } else { 3 })
+    c.u(off)
+}
+
+pub const I32LD: u8 = 0x28
+pub const I64LD: u8 = 0x29
+pub const F64LD: u8 = 0x2B
+pub const I32LD8: u8 = 0x2D
+pub const I32ST: u8 = 0x36
+pub const I64ST: u8 = 0x37
+pub const F64ST: u8 = 0x39
+pub const TI: u8 = 0x7F
+pub const TL: u8 = 0x7E
+pub const TD: u8 = 0x7C
+
+pub fn local(mut c: C, ty: u8) -> u64 {
+    let got: u64 = NONE
+    if ty == TI && c.fi.len() > 0 { got = c.fi.pop() ?? NONE }
+    if ty == TL && c.fl.len() > 0 { got = c.fl.pop() ?? NONE }
+    if ty == TD && c.fd.len() > 0 { got = c.fd.pop() ?? NONE }
+    if got != NONE { return got }
+    c.lt.push(ty)
+    c.np + c.lt.len() - 1
+}
+
+pub fn free(mut c: C, ty: u8, l: u64) {
+    if ty == TI { c.fi.push(l) } else { if ty == TL { c.fl.push(l) } else { c.fd.push(l) } }
+}
+
+/// 署名の文字列から型番号を得る
+pub fn sigtype(mut c: C, s: str) -> u64 {
+    let o: Vec<u8> = [0x60]
+    let k: u64 = 0
+    while s.byte(k) != '>' { k += 1 }
+    leb(mut o, k)
+    for i in 0..s.len() {
+        let x = s.byte(i)
+        if x == '>' { leb(mut o, s.len() - k - 1) } else { o.push(if x == 'i' { TI } else { if x == 'I' { TL } else { TD } }) }
+    }
+    for i in 0..c.types.len() { if c.types[i].view_of().eq(o.view_of()) { return i } }
+    c.types.push(move o)
+    c.types.len() - 1
+}
+
+/// いま組み立てた関数を確定する
+pub fn finish(mut c: C, sig: str, np: u64) {
+    let ty = sigtype(mut c, sig)
+    c.ftypes.push(ty)
+    let h: Vec<u8> = []
+    leb(mut h, c.lt.len())
+    for t in c.lt {
+        h.push(1)
+        h.push(t)
+    }
+    if c.sm {
+        // 状態で飛び分ける外枠: 開始時の状態 = frame[0]
+        let n = c.places.len()
+        if c.ts[c.t].clonable {
+            h.push(0x20)
+            h.push(0)
+            h.push(I32LD)
+            h.push(2)
+            leb(mut h, 184)
+            h.push(0x21)
+            leb(mut h, c.vl)
+        }
+        h.push(0x20)
+        h.push(1)
+        h.push(I32LD)
+        h.push(2)
+        h.push(0)
+        h.push(0x21)
+        leb(mut h, c.st)
+        h.push(0x03)
+        h.push(0x40)
+        for _ in 0..n {
+            h.push(0x02)
+            h.push(0x40)
+        }
+        h.push(0x20)
+        leb(mut h, c.st)
+        h.push(0x0E)
+        leb(mut h, c.labels)
+        for k in 0..c.labels {
+            let at: u64 = 0
+            for i in 0..n { if c.places[i] == k { at = i } }
+            leb(mut h, at)
+        }
+        leb(mut h, 0)
+        for f in c.fixes { patch5(mut c.o, f.pos, f.nest + n - 1 - f.place) }
+        c.o.push(0x0B)
+        c.o.push(0x00)
+    }
+    c.o.push(0x0B)
+    leb(mut c.code, h.len() + c.o.len())
+    c.code.append_copy(h)
+    let base = c.code.len()
+    for r in c.rel { c.coderel.push(base + r) }
+    c.code.append_copy(c.o)
+    c.nfun += 1
+}
+
+pub fn begin(mut c: C, np: u64) {
+    c.o.clear()
+    c.rel.clear()
+    c.lt.clear()
+    c.fi.clear()
+    c.fl.clear()
+    c.fd.clear()
+    c.ti.clear()
+    c.tl.clear()
+    c.td.clear()
+    c.places.clear()
+    c.fixes.clear()
+    c.np = np
+    c.sm = false
+    c.nest = 0
+    c.labels = 0
+    c.slots = 0
+    c.cold = false
+    c.solo = false
+    c.again = NONE
+    let n = c.vs.len()
+    c.have = Vec.filled<u64>(n, 0)
+    c.loc = Vec.filled<u64>(n, NONE)
+    c.locd = Vec.filled<u64>(n, NONE)
+}
+
+fn section(mut m: Vec<u8>, id: u8, body: Vec<u8>) {
+    m.push(id)
+    leb(mut m, body.len())
+    m.append_copy(body)
+}
+
+fn name(mut o: Vec<u8>, s: str) {
+    leb(mut o, s.len())
+    o.push_str(s)
+}
+
+/// モジュール全体。coderelはモジュール内の位置に直す
+pub fn module(mut c: C, scripts: u64, run: u64, start: u64) -> Vec<u8> {
+    let m: Vec<u8> = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+    let tab = import_table()
+    let im: Vec<u8> = []
+    leb(mut im, tab.len() + 1)
+    name(mut im, "rt")
+    name(mut im, "memory")
+    im.push(2)
+    im.push(0)
+    im.push(1)
+    for s in tab {
+        let k: u64 = 0
+        while s.byte(k) != ':' { k += 1 }
+        let n = s[0..k].clone()
+        name(mut im, if n.starts_with("rt_") { "rt" } else { "h" })
+        name(mut im, n)
+        im.push(0)
+        let ty = sigtype(mut c, s[(k + 1)..s.len()].clone())
+        leb(mut im, ty)
+    }
+    let tag = sigtype(mut c, ">")
+    let ty: Vec<u8> = []
+    leb(mut ty, c.types.len())
+    for t in c.types { ty.append_copy(t) }
+    section(mut m, 1, ty)
+    section(mut m, 2, im)
+    let f: Vec<u8> = []
+    leb(mut f, c.ftypes.len())
+    for t in c.ftypes { leb(mut f, t) }
+    section(mut m, 3, f)
+    let t: Vec<u8> = [1, 0x70, 0]
+    leb(mut t, scripts + 1)
+    section(mut m, 4, t)
+    let g: Vec<u8> = [1, 0]
+    leb(mut g, tag)
+    section(mut m, 13, g)
+    section(mut m, 6, [2, TI, 1, 0x41, 0, 0x0B, TI, 1, 0x41, 0, 0x0B])
+    let e: Vec<u8> = [1]
+    name(mut e, "run")
+    e.push(0)
+    leb(mut e, run)
+    section(mut m, 7, e)
+    let s: Vec<u8> = []
+    leb(mut s, start)
+    section(mut m, 8, s)
+    let el: Vec<u8> = [1, 0, 0x41, 0, 0x0B]
+    leb(mut el, scripts)
+    for i in 0..scripts { leb(mut el, FIRST + i) }
+    section(mut m, 9, el)
+    let head: Vec<u8> = []
+    leb(mut head, c.nfun)
+    m.push(10)
+    leb(mut m, head.len() + c.code.len())
+    m.append_copy(head)
+    let base = m.len()
+    for i in 0..c.coderel.len() { c.coderel[i] += base }
+    m.append_copy(c.code)
+    section(mut m, 0, names(c))
+    m
+}
+
+/// 関数名。プロファイラとスタックトレースのため
+fn names(c: C) -> Vec<u8> {
+    let b: Vec<u8> = []
+    leb(mut b, 4 + c.scripts.len() + c.ps.len())
+    let fixed = ["start", "run", "mod", "random"]
+    for i in 0..4u64 {
+        leb(mut b, FIRST - 4 + i)
+        name(mut b, fixed[i])
+    }
+    for i in 0..c.scripts.len() {
+        leb(mut b, FIRST + i)
+        name(mut b, "script $i")
+    }
+    for p in c.ps {
+        leb(mut b, p.fidx)
+        let n: Vec<u8> = []
+        for k in p.code.s..p.code.e { if n.len() < 60 { n.push(if c.src[k] >= 32 && c.src[k] < 127 { c.src[k] } else { '?' }) } }
+        leb(mut b, n.len())
+        b.append_copy(n)
+    }
+    let o: Vec<u8> = []
+    name(mut o, "name")
+    o.push(1)
+    leb(mut o, b.len())
+    o.append_copy(b)
+    o
+}

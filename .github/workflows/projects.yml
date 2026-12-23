@@ -1,0 +1,51 @@
+# Real projects against TurboWarp. Started by hand: each run downloads the projects from Scratch.
+# They are other people's work, so they are never uploaded as artifacts or caches.
+name: Projects
+on:
+  workflow_dispatch:
+    inputs:
+      ids: { description: "Project IDs separated by spaces (empty: all in tools/corpus/projects.json)", default: "" }
+      mode: { description: "What to run", type: choice, options: [compare, bench], default: compare }
+      frames: { description: "Frames to compare, such as 10,60 (empty: from scenarios.json)", default: "" }
+permissions: { contents: read, actions: read }
+
+jobs:
+  pick:
+    runs-on: ubuntu-24.04
+    outputs: { ids: "${{ steps.ids.outputs.ids }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - id: ids
+        env: { IDS: "${{ inputs.ids }}" }
+        run: |
+          node -e '
+            const ids = process.env.IDS.split(/\s+/).filter(Boolean);
+            if (ids.some(id => !/^\d+$/.test(id))) throw new Error("bad id");
+            const all = Object.values(JSON.parse(require("fs").readFileSync("tools/corpus/projects.json"))).flat();
+            console.log("ids=" + JSON.stringify(ids.length ? ids : all));' >> "$GITHUB_OUTPUT"
+  run:
+    needs: pick
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: { id: "${{ fromJSON(needs.pick.outputs.ids) }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: Take the newest wasm built on main
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh run download "$(gh run list -w ci.yml -b main -s success -L 1 --json databaseId -q '.[0].databaseId')" -n wasm -D dist
+      - run: sh tools/ref/setup.sh && node tools/ref/build.mjs && cd tools/ref && npx playwright-core install --with-deps --only-shell chromium
+      - run: node tools/corpus/fetch.mjs ${{ matrix.id }}
+      - name: Compare with TurboWarp
+        if: inputs.mode == 'compare'
+        env: { FRAMES: "${{ inputs.frames }}" }
+        run: node tools/conform/compare.mjs ${FRAMES:+--frames "$FRAMES"} ${{ matrix.id }} | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - name: Measure against TurboWarp
+        if: inputs.mode == 'bench'
+        run: node tools/conform/bench.mjs --engine both --reps 3 ${{ matrix.id }} | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash

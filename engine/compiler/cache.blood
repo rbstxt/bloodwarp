@@ -1,0 +1,335 @@
+/// 変数の値と、リストの長さ・中身の番地を関数内のローカルに覚えておく。
+///
+/// have[v]の印: 1 ローカルに変数の値/リストの長さがある、2 リストの中身の番地がある、4 変数の値をまだメモリへ書いていないかもしれない。
+///
+/// 中断しない関数では、変数への代入はローカルだけに行い、メモリへはまとめて書く(flush)。書くのは、関数を出るとき、
+/// その変数に触る手続きを呼ぶ前、スレッドの終了やほかのスクリプトに見えうる処理の前。文字列の回収はフレームの間だけなので、
+/// 途中のメモリが古くても困らない。
+/// 分岐とループの決まり: 印4は、合流するすべての道でローカルが有効な変数にだけ残せる。そこで道が分かれる前に
+/// 「途中で知らないうちに変わる」変数を書き(split)、道の終わりで、残せない変数を書く(settle)。
+/// 中断しうる関数(状態機械)では、これまでどおり毎回メモリにも書く。リストの長さも毎回書く。
+namespace bwc
+
+fn slot_of(mut c: C, v: u64) -> u64 {
+    if c.loc[v] == NONE {
+        c.lt.push(if c.vs[v].list { TI } else { TD })
+        c.loc[v] = c.np + c.lt.len() - 1
+    }
+    c.loc[v]
+}
+
+fn data_of(mut c: C, v: u64) -> u64 {
+    if c.locd[v] == NONE {
+        c.lt.push(TI)
+        c.locd[v] = c.np + c.lt.len() - 1
+    }
+    c.locd[v]
+}
+
+/// 変数の値(f64のビット)か、リストの長さ(i32)を積む
+pub fn read(mut c: C, v: u64) {
+    if (c.have[v] & 1) != 0 {
+        c.get_(c.loc[v])
+        return
+    }
+    let off = vaddr(mut c, v)
+    if c.vs[v].list { c.mem(I32LD, off + 4) } else { c.mem(F64LD, off) }
+    if c.cold { return }
+    let l = slot_of(mut c, v)
+    c.tee_(l)
+    c.have[v] |= 1
+}
+
+/// リストの中身の番地を積む
+pub fn read_data(mut c: C, v: u64) {
+    if (c.have[v] & 2) != 0 {
+        c.get_(c.locd[v])
+        return
+    }
+    let off = vaddr(mut c, v)
+    c.mem(I32LD, off)
+    if c.cold { return }
+    let l = data_of(mut c, v)
+    c.tee_(l)
+    c.have[v] |= 2
+}
+
+/// 分岐に入る前に、中身の番地をローカルへ入れておく
+pub fn need_data(mut c: C, v: u64) {
+    if c.cold || (c.have[v] & 2) != 0 { return }
+    read_data(mut c, v)
+    c.b(0x1A)
+}
+
+/// 積まれた値をローカルに控える(スタックには残す)。このあとメモリへも書くこと
+pub fn note(mut c: C, v: u64) {
+    let l = slot_of(mut c, v)
+    c.tee_(l)
+    c.have[v] |= 1
+}
+
+/// 積まれた値(f64)を変数へ入れる。中断しない関数専用
+pub fn keep_var(mut c: C, v: u64) {
+    let l = slot_of(mut c, v)
+    c.set_(l)
+    c.have[v] |= 5
+}
+
+/// もしの片側を試し計算する間、書く変数を写しのローカルへ向ける。戻り値は元のローカル
+pub fn shadow(mut c: C, m: Vec<u64>) -> Vec<u64> {
+    let old = c.loc.clone()
+    for i in 0..c.vs.len() {
+        if (m[i] & 2) == 0 { continue }
+        c.lt.push(TD)
+        let t = c.np + c.lt.len() - 1
+        c.get_(old[i])
+        c.set_(t)
+        c.loc[i] = t
+    }
+    old
+}
+
+/// 写しをやめて元のローカルに戻す。途中で初めて読んだ変数の割り当ては残す。戻り値は写しのローカル
+pub fn unshadow(mut c: C, m: Vec<u64>, old: Vec<u64>) -> Vec<u64> {
+    let was = c.loc.clone()
+    for i in 0..c.vs.len() {
+        if (m[i] & 2) != 0 { c.loc[i] = old[i] }
+    }
+    was
+}
+
+fn write_back(mut c: C, v: u64) {
+    let off = vaddr(mut c, v)
+    c.get_(c.loc[v])
+    c.mem(F64ST, off)
+}
+
+/// まだ書いていない変数をすべてメモリへ書く
+pub fn flush(mut c: C) {
+    for i in 0..c.have.len() {
+        if (c.have[i] & 4) != 0 {
+            write_back(mut c, i)
+            c.have[i] &= 3
+        }
+    }
+}
+
+/// 条件つきの場所用: 書くが、印は残す
+pub fn flush_kept(mut c: C) { for i in 0..c.have.len() { if (c.have[i] & 4) != 0 { write_back(mut c, i) } } }
+
+/// 道が分かれる前: 途中で勝手に変わりうるものを書いておく
+pub fn split(mut c: C, m: Vec<u64>) {
+    for i in 0..c.have.len() {
+        if (c.have[i] & 4) != 0 && (m[i] & 4) != 0 {
+            write_back(mut c, i)
+            c.have[i] &= 3
+        }
+    }
+}
+
+/// 道の終わり: 合流先で有効といえない変数を書く
+pub fn settle(mut c: C, before: Vec<u64>, m: Vec<u64>) {
+    for i in 0..c.have.len() {
+        if (c.have[i] & 4) != 0 && ((before[i] & 1) == 0 || (m[i] & 4) != 0) {
+            write_back(mut c, i)
+            c.have[i] &= 3
+        }
+    }
+}
+
+/// 手続きpを呼ぶ前: 呼び先が触る変数を書く。呼び先でスレッドが終わりうるなら全部
+pub fn before_call(mut c: C, p: u64) {
+    let n = c.vs.len() + 1
+    if c.acc[p * n + n - 1] {
+        flush(mut c)
+        return
+    }
+    for i in 0..c.have.len() {
+        if (c.have[i] & 4) != 0 && c.acc[p * n + i] {
+            write_back(mut c, i)
+            c.have[i] &= 3
+        }
+    }
+}
+
+pub fn forget(mut c: C, v: u64) { c.have[v] = 0 }
+
+pub fn forget_all(mut c: C) { for i in 0..c.have.len() { c.have[i] = 0 } }
+
+/// 合流: どちらの道でも有効なものだけ残す
+pub fn meet(mut c: C, other: Vec<u64>) {
+    for i in 0..c.have.len() {
+        let both = c.have[i] & other[i] & 3
+        let late = (c.have[i] | other[i]) & 4
+        if late != 0 && (both & 1) == 0 { trap_merge() }
+        c.have[i] = both | late
+    }
+}
+
+/// 上の決まりが破れたら、間違った作品を作るより変換を失敗させる
+fn trap_merge() {
+    let none: Vec<u64> = []
+    let x = none[0]
+    if x == 1 { return }
+}
+
+/// 呼び出し先が書き換えるものを忘れる
+pub fn after_call(mut c: C, p: u64) {
+    let n = c.vs.len() + 1
+    for i in 0..(n - 1) { if c.mods[p * n + i] { c.have[i] = 0 } }
+}
+
+/// 手続きごとに、書き換えうるもの(mods)と触るもの(acc)を、呼び先もたどって求める。
+/// 各行の最後の1列は「スレッドの終了や、変数がほかから見える処理を含む」印
+pub fn mod_sets(mut c: C) {
+    let n = c.vs.len() + 1
+    c.mods = Vec.filled<bool>(n * c.ps.len(), false)
+    c.acc = Vec.filled<bool>(n * c.ps.len(), false)
+    // 呼び出し関係は walk が表を見て足すので、変わらなくなるまで繰り返す
+    c.changed = true
+    while c.changed {
+        c.changed = false
+        for p in 0..c.ps.len() {
+            let m = Vec.filled<u64>(n, 0)
+            walk(c, c.ps[p].body, mut m)
+            for i in 0..n {
+                if (m[i] & 6) != 0 && !c.mods[p * n + i] {
+                    c.mods[p * n + i] = true
+                    c.changed = true
+                }
+                if m[i] != 0 && !c.acc[p * n + i] {
+                    c.acc[p * n + i] = true
+                    c.changed = true
+                }
+            }
+        }
+    }
+}
+
+/// 変数の途中の値がほかから見えず、スレッドも終わらせない文
+pub fn quiet(o: Sp) -> bool {
+    o is .Set | .Push | .Del | .DelAll | .Insert | .Replace | .If | .Repeat | .Forever | .Until | .While | .For | .StopThis | .Return | .Call | .Goto | .Move | .Dir | .RotStyle | .Costume | .NextCostume | .Effect | .EffectAdd | .EffectsClear | .Size | .SizeAdd | .Show | .Hide | .PenClear | .PenDown | .PenUp | .PenStamp | .PenSize | .PenSizeAdd | .PenColor | .PenParam | .PenParamAdd
+}
+
+/// 文の列が触るもの。1: 読む 2: この関数が書く(ローカルも更新される) 4: 知らないうちに変わる(呼び出し・挿入・削除) 8: 中身を読む 16: 呼び先が触る
+pub fn walk(c: C, head: u64, mut m: Vec<u64>) {
+    let i = head
+    while i != 0 {
+        let s = c.ss[i]
+        if !quiet(s.op) { m[c.vs.len()] |= 1 }
+        match s.op {
+            .Set => {
+                m[s.a] |= 2
+                see(c, s.b, mut m)
+            }
+            .Push => {
+                m[s.a] |= 11
+                see(c, s.b, mut m)
+            }
+            .DelAll => { m[s.a] |= 2 }
+            .Del => {
+                m[s.a] |= if c.ns[s.b].op == Op.Str { 3 } else { 4 }
+                see(c, s.b, mut m)
+            }
+            .Insert => {
+                m[s.a] |= 4
+                see(c, s.b, mut m)
+                see(c, s.c, mut m)
+            }
+            .Replace => {
+                m[s.a] |= 9
+                see(c, s.b, mut m)
+                see(c, s.c, mut m)
+            }
+            .If => {
+                see(c, s.a, mut m)
+                walk(c, s.b, mut m)
+                walk(c, s.c, mut m)
+            }
+            .Repeat | .Until | .While => {
+                see(c, s.a, mut m)
+                walk(c, s.b, mut m)
+            }
+            .Forever => walk(c, s.b, mut m),
+            .For => {
+                m[s.a] |= 2
+                see(c, s.b, mut m)
+                walk(c, s.c, mut m)
+            }
+            .Goto => {
+                if s.a != NONE { see(c, s.a, mut m) }
+                if s.b != NONE { see(c, s.b, mut m) }
+            }
+            .Glide => {
+                see(c, s.a, mut m)
+                see(c, s.b, mut m)
+                see(c, s.c, mut m)
+            }
+            .SayFor => {
+                see(c, s.a, mut m)
+                see(c, s.c, mut m)
+            }
+            .Effect | .EffectAdd | .PenParam | .PenParamAdd | .SoundEffect | .Layer => see(c, s.b, mut m),
+            .Wait | .WaitUntil | .Move | .Dir | .GotoMenu | .Towards | .Costume | .Backdrop | .BackdropWait | .Size | .SizeAdd | .Say | .Clone | .Broadcast | .BroadcastWait | .Ask | .PenSize | .PenSizeAdd | .PenColor | .Sound | .SoundWait | .Vol | .Monitor | .Return | .Edge => see(c, s.a, mut m),
+            .Call => see_call(c, s.a, mut m),
+            _ => {}
+        }
+        i = s.nx
+    }
+}
+
+fn see_call(c: C, k: u64, mut m: Vec<u64>) {
+    let p = c.args[k]
+    for i in 0..c.ps[p].an { see(c, c.args[k + 1 + i], mut m) }
+    let n = c.vs.len() + 1
+    for i in 0..n {
+        if c.mods[p * n + i] { m[i] |= 4 }
+        if c.acc[p * n + i] { m[i] |= 16 }
+    }
+}
+
+fn see(c: C, i: u64, mut m: Vec<u64>) {
+    let n = c.ns[i]
+    if n.op == Op.Of { m[c.vs.len()] |= 1 }
+    match n.op {
+        .Var | .Len => { m[n.a] |= 1 }
+        .Get => {
+            m[n.a] |= 9
+            see(c, n.b, mut m)
+        }
+        .Has | .Find => see(c, n.b, mut m),
+        .Call => see_call(c, n.a, mut m),
+        .Add | .Sub | .Mul | .Div | .Mod | .Lt | .Gt | .Eq | .And | .Or | .Join | .Letter | .Contains | .ColorTouch | .Of | .Random => {
+            see(c, n.a, mut m)
+            see(c, n.b, mut m)
+        }
+        .Round | .Abs | .Floor | .Ceil | .Sqrt | .Sin | .Cos | .Tan | .Asin | .Acos | .Atan | .Ln | .Log | .Exp | .Pow10 | .Not | .StrLen | .Key | .Touching | .TouchColor | .Dist => see(c, n.a, mut m),
+        _ => {}
+    }
+}
+
+/// ループの手前で呼ぶ。ループ内で勝手に変わるものを忘れ、残りのうち使うものを先に読み込む。
+/// 戻り値はループの先頭(と出口)で成り立つ状態
+pub fn enter_loop(mut c: C, m: Vec<u64>) -> Vec<u64> {
+    let budget: u64 = 64
+    split(mut c, m)
+    for i in 0..c.vs.len() {
+        if (m[i] & 4) != 0 {
+            c.have[i] = 0
+            continue
+        }
+        // 書くだけの変数も読み込んでおけば、ループの中では一度もメモリへ書かずに済む
+        let held = !c.sm && !c.vs[i].list && (m[i] & 2) != 0
+        if budget > 0 && ((m[i] & 1) != 0 || held) && (c.have[i] & 1) == 0 {
+            read(mut c, i)
+            c.b(0x1A)
+            budget -= 1
+        }
+        if held && (c.have[i] & 1) != 0 { c.have[i] |= 4 }
+        if budget > 0 && (m[i] & 8) != 0 && (c.have[i] & 2) == 0 {
+            need_data(mut c, i)
+            budget -= 1
+        }
+    }
+    c.have.clone()
+}

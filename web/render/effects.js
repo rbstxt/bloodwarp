@@ -1,0 +1,119 @@
+// MPL-2.0. Effect conversion and CPU effect maths ported from scratch-render ShaderManager.js and EffectTransform.js.
+export const EFFECT = {
+    color: {mask: 1 << 0, converter: x => (x / 200) % 1},
+    fisheye: {mask: 1 << 1, converter: x => Math.max(0, (x + 100) / 100)},
+    whirl: {mask: 1 << 2, converter: x => -x * Math.PI / 180},
+    pixelate: {mask: 1 << 3, converter: x => Math.abs(x) / 10},
+    mosaic: {mask: 1 << 4, converter: x => {
+        x = Math.round((Math.abs(x) + 10) / 10);
+        return Math.max(1, Math.min(x, 512));
+    }},
+    brightness: {mask: 1 << 5, converter: x => Math.max(-100, Math.min(x, 100)) / 100},
+    ghost: {mask: 1 << 6, converter: x => 1 - (Math.max(0, Math.min(x, 100)) / 100)}
+};
+export const EFFECT_NAMES = Object.keys(EFFECT);
+
+export const convertEffects = (raw, out) => {
+    for (let i = 0; i < 7; i++) out[i] = EFFECT[EFFECT_NAMES[i]].converter(raw[i]);
+    return out;
+};
+export const effectMask = raw => {
+    let mask = 0;
+    for (let i = 0; i < 7; i++) if (raw[i]) mask |= 1 << i;
+    return mask;
+};
+
+export const rgbToHsv = (rgb, dst) => {
+    let r = rgb[0] / 255, g = rgb[1] / 255, b = rgb[2] / 255;
+    let K = 0, tmp;
+    if (g < b) { tmp = g; g = b; b = tmp; K = -1; }
+    if (r < g) { tmp = r; r = g; g = tmp; K = (-2 / 6) - K; }
+    const chroma = r - Math.min(g, b);
+    dst[0] = Math.abs(K + ((g - b) / ((6 * chroma) + Number.EPSILON)));
+    dst[1] = chroma / (r + Number.EPSILON);
+    dst[2] = r;
+    return dst;
+};
+export const hsvToRgb = (hsv, dst) => {
+    let [h, s, v] = hsv;
+    if (s === 0) {
+        dst[0] = dst[1] = dst[2] = (v * 255) + 0.5;
+        return dst;
+    }
+    h %= 1;
+    const i = (h * 6) | 0;
+    const f = (h * 6) - i;
+    const p = v * (1 - s), q = v * (1 - (s * f)), t = v * (1 - (s * (1 - f)));
+    let r = 0, g = 0, b = 0;
+    switch (i) {
+    case 0: r = v; g = t; b = p; break;
+    case 1: r = q; g = v; b = p; break;
+    case 2: r = p; g = v; b = t; break;
+    case 3: r = p; g = q; b = v; break;
+    case 4: r = t; g = p; b = v; break;
+    case 5: r = v; g = p; b = q; break;
+    }
+    dst[0] = (r * 255) + 0.5; dst[1] = (g * 255) + 0.5; dst[2] = (b * 255) + 0.5;
+    return dst;
+};
+
+const hsvWork = [0, 0, 0];
+export const transformColor = (fx, mask, inOutColor) => {
+    if (inOutColor[3] === 0) return inOutColor;
+    const enableColor = (mask & EFFECT.color.mask) !== 0;
+    const enableBrightness = (mask & EFFECT.brightness.mask) !== 0;
+    if (enableColor || enableBrightness) {
+        const alpha = inOutColor[3] / 255;
+        inOutColor[0] /= alpha; inOutColor[1] /= alpha; inOutColor[2] /= alpha;
+        if (enableColor) {
+            const hsv = rgbToHsv(inOutColor, hsvWork);
+            const minV = 0.11 / 2.0, minS = 0.09;
+            if (hsv[2] < minV) { hsv[0] = 0; hsv[1] = 1; hsv[2] = minV; }
+            else if (hsv[1] < minS) { hsv[0] = 0; hsv[1] = minS; }
+            hsv[0] = (fx[0] + hsv[0] + 1);
+            hsvToRgb(hsv, inOutColor);
+        }
+        if (enableBrightness) {
+            const brightness = fx[5] * 255;
+            inOutColor[0] += brightness; inOutColor[1] += brightness; inOutColor[2] += brightness;
+        }
+        inOutColor[0] *= alpha; inOutColor[1] *= alpha; inOutColor[2] *= alpha;
+    }
+    if ((mask & EFFECT.ghost.mask) !== 0) {
+        inOutColor[0] *= fx[6]; inOutColor[1] *= fx[6]; inOutColor[2] *= fx[6]; inOutColor[3] *= fx[6];
+    }
+    return inOutColor;
+};
+
+export const transformPoint = (fx, mask, skinWidth, skinHeight, srcX, srcY, dst) => {
+    let x = srcX, y = srcY;
+    if ((mask & EFFECT.mosaic.mask) !== 0) {
+        x = (fx[4] * x) % 1;
+        y = (fx[4] * y) % 1;
+    }
+    if ((mask & EFFECT.pixelate.mask) !== 0) {
+        const texelX = skinWidth / fx[3];
+        const texelY = skinHeight / fx[3];
+        x = (Math.floor(x * texelX) + 0.5) / texelX;
+        y = (Math.floor(y * texelY) + 0.5) / texelY;
+    }
+    if ((mask & EFFECT.whirl.mask) !== 0) {
+        const offsetX = x - 0.5, offsetY = y - 0.5;
+        const offsetMagnitude = Math.sqrt((offsetX * offsetX) + (offsetY * offsetY));
+        const whirlFactor = Math.max(1 - (offsetMagnitude / 0.5), 0);
+        const whirlActual = fx[2] * whirlFactor * whirlFactor;
+        const sinWhirl = Math.sin(whirlActual), cosWhirl = Math.cos(whirlActual);
+        x = (cosWhirl * offsetX) + (sinWhirl * offsetY) + 0.5;
+        y = (-sinWhirl * offsetX) + (cosWhirl * offsetY) + 0.5;
+    }
+    if ((mask & EFFECT.fisheye.mask) !== 0) {
+        const vX = (x - 0.5) / 0.5, vY = (y - 0.5) / 0.5;
+        const vLength = Math.sqrt((vX * vX) + (vY * vY));
+        const r = Math.pow(Math.min(vLength, 1), fx[1]) * Math.max(1, vLength);
+        const unitX = vX / vLength, unitY = vY / vLength;
+        x = 0.5 + (r * unitX * 0.5);
+        y = 0.5 + (r * unitY * 0.5);
+    }
+    dst[0] = x; dst[1] = y;
+    return dst;
+};

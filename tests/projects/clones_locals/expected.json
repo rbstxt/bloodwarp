@@ -1,0 +1,129 @@
+{
+  "frames": 8,
+  "state": [
+    {
+      "name": "Stage",
+      "clone": false,
+      "x": 0,
+      "y": 0,
+      "vars": [],
+      "lists": []
+    },
+    {
+      "name": "tester",
+      "clone": false,
+      "x": 0,
+      "y": 0,
+      "vars": [
+        [
+          "local",
+          100
+        ],
+        [
+          "out:touching_tester",
+          true
+        ],
+        [
+          "out:touching_red",
+          true
+        ],
+        [
+          "out:red_touching_red",
+          true
+        ],
+        [
+          "out:original_done",
+          1
+        ],
+        [
+          "out:clone_scripts",
+          0
+        ]
+      ],
+      "lists": [
+        [
+          "localList",
+          3
+        ]
+      ]
+    },
+    {
+      "name": "tester",
+      "clone": true,
+      "x": 10,
+      "y": 0,
+      "vars": [
+        [
+          "local",
+          15
+        ],
+        [
+          "out:touching_tester",
+          0
+        ],
+        [
+          "out:touching_red",
+          0
+        ],
+        [
+          "out:red_touching_red",
+          0
+        ],
+        [
+          "out:original_done",
+          0
+        ],
+        [
+          "out:clone_scripts",
+          1
+        ]
+      ],
+      "lists": [
+        [
+          "localList",
+          3
+        ]
+      ]
+    },
+    {
+      "name": "tester",
+      "clone": true,
+      "x": 10,
+      "y": 0,
+      "vars": [
+        [
+          "local",
+          15
+        ],
+        [
+          "out:touching_tester",
+          0
+        ],
+        [
+          "out:touching_red",
+          0
+        ],
+        [
+          "out:red_touching_red",
+          0
+        ],
+        [
+          "out:original_done",
+          0
+        ],
+        [
+          "out:clone_scripts",
+          1
+        ]
+      ],
+      "lists": [
+        [
+          "localList",
+          3
+        ]
+      ]
+    }
+  ],
+  "capturedWith": "TurboWarp pinned tools/ref",
+  "seed": 1234567
+}

@@ -1,0 +1,465 @@
+/// IRの解析: クローンされうるスプライト、名前と番号の衝突、静的データの配置、値の種類、中断の有無
+namespace bwc
+
+pub fn analyze(mut c: C) {
+    clones(mut c)
+    if c.conflict { taint(mut c) }
+    layout(mut c)
+    c.changed = true
+    while c.changed {
+        c.changed = false
+        kinds(mut c)
+    }
+    flags(mut c)
+    c.changed = true
+    while c.changed {
+        c.changed = false
+        for i in 0..c.ps.len() {
+            let p = c.ps[i]
+            let y = yields(mut c, p.body, p.warp, i)
+            if y != p.y {
+                c.ps[i].y = y
+                c.changed = true
+            }
+        }
+    }
+    for i in 0..c.scripts.len() {
+        let y = yields(mut c, c.scripts[i].body, false, NONE)
+        c.scripts[i].y = y
+    }
+}
+
+/// どのスプライトがクローンされうるか。名前が実行時に決まるなら全部
+fn clones(mut c: C) {
+    for i in 0..c.scripts.len() { clone_walk(mut c, c.scripts[i].body, c.scripts[i].t) }
+    for i in 0..c.ps.len() { clone_walk(mut c, c.ps[i].body, c.ps[i].t) }
+}
+
+fn clone_walk(mut c: C, head: u64, t: u64) {
+    let i = head
+    while i != 0 {
+        let s = c.ss[i]
+        if s.op == Sp.Clone {
+            let n = c.ns[s.a]
+            if n.op == Op.Str {
+                let r = c.strs[n.a].r
+                if eqs(c, r, "_myself_") { c.ts[t].clonable = true }
+                for k in 1..c.ts.len() { if eqr(c, text(mut c, c.r(c.get(c.ts[k].j, "name"))), r) { c.ts[k].clonable = true } }
+            } else {
+                for k in 1..c.ts.len() { c.ts[k].clonable = true }
+            }
+        }
+        if s.op is .If | .Repeat | .Forever | .Until | .While { clone_walk(mut c, s.b, t) }
+        if s.op is .If | .For { clone_walk(mut c, s.c, t) }
+        i = s.nx
+    }
+}
+
+/// コスチューム切り替えに文字列のまま届きうる変数・リスト・引数に印を付ける
+fn taint(mut c: C) {
+    c.changed = true
+    while c.changed {
+        c.changed = false
+        for i in 1..c.ss.len() {
+            let s = c.ss[i]
+            if s.op is .Costume | .Backdrop | .BackdropWait { mark(mut c, s.a) }
+            if s.op == Sp.Set && c.vs[s.a].keep { mark(mut c, s.b) }
+            if s.op == Sp.Push && c.vs[s.a].keep { mark(mut c, s.b) }
+            if (s.op is .Insert | .Replace) && c.vs[s.a].keep { mark(mut c, s.c) }
+            if s.op == Sp.Call { mark_args(mut c, s.a) }
+        }
+        for i in 0..c.ns.len() { if c.ns[i].op == Op.Call { mark_args(mut c, c.ns[i].a) } }
+    }
+}
+
+fn mark_args(mut c: C, k: u64) {
+    let p = c.ps[c.args[k]]
+    for i in 0..p.an { if c.params[p.a0 + i].keep { mark(mut c, c.args[k + 1 + i]) } }
+}
+
+fn mark(mut c: C, i: u64) {
+    let n = c.ns[i]
+    if (n.op is .Var | .Get) && !c.vs[n.a].keep {
+        c.vs[n.a].keep = true
+        c.changed = true
+    }
+    if n.op == Op.Arg && !c.params[n.a].keep {
+        c.params[n.a].keep = true
+        c.changed = true
+    }
+}
+
+pub fn put32(mut c: C, at: u64, v: u64) { c.img.put_u32_le(at, v.to_u32()) }
+pub fn putf(mut c: C, at: u64, v: f64) { c.img.put_u64_le(at, v.to_bits()) }
+fn putrel(mut c: C, at: u64, v: u64) {
+    put32(mut c, at, v)
+    c.imgrel.push(at)
+}
+fn align(mut c: C) { while c.img.len() % 8 != 0 { c.img.push(0) } }
+
+/// 文字列をイメージに置き、その値(タグ付き、位置は相対)を返す
+fn string(mut c: C, r: R) -> u64 {
+    align(mut c)
+    let at = c.img.len()
+    c.img.resize_u8(at + 16, 0)
+    let i = r.s
+    let n: u64 = 0
+    while i < r.e {
+        let x = c.src[i].to_u64()
+        if x < 128 {
+            c.img.push_u16_le(x.to_u16())
+            n += 1
+            i += 1
+            continue
+        }
+        let v: u64 = 0
+        if x < 224 {
+            v = (x & 31) << 6 | (c.src[i + 1].to_u64() & 63)
+            i += 2
+        } else {
+            if x < 240 {
+                v = (x & 15) << 12 | (c.src[i + 1].to_u64() & 63) << 6 | (c.src[i + 2].to_u64() & 63)
+                i += 3
+            } else {
+                v = (x & 7) << 18 | (c.src[i + 1].to_u64() & 63) << 12 | (c.src[i + 2].to_u64() & 63) << 6 | (c.src[i + 3].to_u64() & 63)
+                i += 4
+            }
+        }
+        if v >= 65536 {
+            v -= 65536
+            c.img.push_u16_le((0xD800 + (v >> 10)).to_u16())
+            c.img.push_u16_le((0xDC00 + (v & 1023)).to_u16())
+            n += 2
+        } else {
+            c.img.push_u16_le(v.to_u16())
+            n += 1
+        }
+    }
+    put32(mut c, at, n)
+    align(mut c)
+    TAG_STR | at
+}
+
+pub fn str_value(mut c: C, id: u64) -> u64 {
+    if c.strs[id].at == 0 {
+        let v = string(mut c, c.strs[id].r)
+        c.strs[id].at = v
+    }
+    c.strs[id].at
+}
+
+/// 文字列1つ(JSON上の範囲)を値にする。idsに入れて重複をまとめる
+fn literal(mut c: C, r0: R) -> u64 {
+    let r = text(mut c, r0)
+    let i = str_id(mut c, r)
+    str_value(mut c, i)
+}
+
+fn kind_of(v: u64, empty: bool) -> u64 {
+    if v >= TAG_STR { return if empty { 8 } else { 16 } }
+    if v >= TAG_BOOL { return 32 }
+    if (v & 0x7FFF_FFFF_FFFF_FFFF) == 0x7FF0_0000_0000_0000 { 2 } else { 1 }
+}
+
+fn store(mut c: C, at: u64, v: u64) {
+    c.img.put_u64_le(at, v)
+    if v >= TAG_STR { c.imgrel.push(at) }
+}
+
+/// JSONの値(kと範囲)をイメージの値にする
+fn json_value(mut c: C, k: u64, r: R, keep: bool) -> u64 {
+    if k == 1 { return TAG_BOOL | 1 }
+    if k == 2 { return TAG_BOOL }
+    let n = number(c, r)
+    if k == 3 { return n.v.to_bits() }
+    if k == 4 && n.ok && n.canon && !(keep && conflicts(c, r)) { return n.v.to_bits() }
+    if k == 0 { return literal(mut c, R { s: 0, e: 0 }) }
+    literal(mut c, r)
+}
+
+fn layout(mut c: C) {
+    // 先頭16バイトは使わない(0番地を避ける)
+    c.img.resize_u8(16, 0)
+    for i in 0..c.strs.len() { let _ = str_value(mut c, i) }
+    // 変数ブロック
+    for t in 0..c.ts.len() {
+        let off: u64 = 0
+        for i in 0..c.vs.len() {
+            if c.vs[i].t == t && !c.vs[i].list {
+                c.vs[i].off = off
+                off += 8
+            }
+        }
+        for i in 0..c.vs.len() {
+            if c.vs[i].t == t && c.vs[i].list {
+                c.vs[i].off = off
+                off += 16
+            }
+        }
+        align(mut c)
+        c.ts[t].vars = c.img.len()
+        c.ts[t].size = off
+        c.img.resize_u8(c.img.len() + off + 16, 0)
+    }
+    for i in 0..c.vs.len() {
+        let v = c.vs[i]
+        let at = c.ts[v.t].vars + v.off
+        if v.list {
+            list(mut c, i, at)
+        } else {
+            if v.init == 0 { continue }
+            let j = c.js[v.init]
+            let x = json_value(mut c, j.k, c.r(v.init), v.keep)
+            store(mut c, at, x)
+            c.vs[i].m = kind_of(x, j.s == j.e || j.k == 0)
+        }
+    }
+    align(mut c)
+    // コスチューム名の表
+    let total: u64 = 0
+    for t in c.ts { total += t.ccount }
+    c.names = c.img.len()
+    c.img.resize_u8(c.names + total * 8 + 8, 0)
+    let k: u64 = 0
+    for t in 0..c.ts.len() {
+        let cs = c.get(c.ts[t].j, "costumes")
+        let x = cs + 1
+        for _ in 0..c.ts[t].ccount {
+            let v = literal(mut c, c.r(c.get(x, "name")))
+            store(mut c, c.names + k * 8, v)
+            k += 1
+            x = c.js[x].nx
+        }
+    }
+    align(mut c)
+    for t in 0..c.ts.len() { target(mut c, t) }
+}
+
+fn list(mut c: C, i: u64, at: u64) {
+    let v = c.vs[i]
+    put32(mut c, at + 12, 3)
+    if v.init == 0 || c.js[v.init].k != 7 { return }
+    let j = c.js[v.init]
+    // 先に中身の数を数えず、要素を一時領域に集める(文字列はイメージに直接置く)
+    let xs: Vec<u64> = []
+    let p = j.s
+    let m: u64 = 0
+    while p < j.e {
+        let ch = c.src[p]
+        if ch == ',' || ch <= ' ' {
+            p += 1
+            continue
+        }
+        if ch == '"' {
+            let e = strend(c, p)
+            let x = json_value(mut c, 4, R { s: p + 1, e: e }, v.keep)
+            xs.push(x)
+            m |= kind_of(x, e == p + 1)
+            p = e + 1
+            continue
+        }
+        let e = p
+        while e < j.e && c.src[e] != ',' && c.src[e] > ' ' { e += 1 }
+        let k: u64 = if ch == 'n' { 0 } else { if ch == 't' { 1 } else { if ch == 'f' { 2 } else { 3 } } }
+        let x = json_value(mut c, k, R { s: p, e: e }, v.keep)
+        xs.push(x)
+        m |= kind_of(x, k == 0)
+        p = e
+    }
+    c.vs[i].m = m
+    if xs.len() == 0 { return }
+    align(mut c)
+    let d = c.img.len()
+    for x in xs { c.img.push_u64_le(x) }
+    if (m & 56) != 0 { for q in 0..xs.len() { if xs[q] >= TAG_STR { c.imgrel.push(d + q * 8) } } }
+    putrel(mut c, at, d)
+    put32(mut c, at + 4, xs.len())
+    put32(mut c, at + 8, xs.len())
+    put32(mut c, at + 12, if (m & 60) == 0 { 3 } else { 2 })
+}
+
+fn jnum(c: C, o: u64, k: str, d: f64) -> f64 {
+    let n = c.get(o, k)
+    if n == 0 { return d }
+    let v = number(c, c.r(n))
+    if v.ok { v.v } else { d }
+}
+
+fn target(mut c: C, t: u64) {
+    let at = c.img.len()
+    c.img.resize_u8(at + 256, 0)
+    let g = c.ts[t]
+    c.ts[t].at = at
+    let j = g.j
+    putf(mut c, at, jnum(c, j, "x", 0.0))
+    putf(mut c, at + 8, jnum(c, j, "y", 0.0))
+    putf(mut c, at + 16, jnum(c, j, "direction", 90.0))
+    putf(mut c, at + 24, jnum(c, j, "size", 100.0))
+    putf(mut c, at + 32, jnum(c, j, "volume", 100.0))
+    let cur = jnum(c, j, "currentCostume", 0.0)
+    if cur >= 0.0 && cur < g.ccount.to_f64() { put32(mut c, at + 96, cur.to_u64()) }
+    put32(mut c, at + 100, if t == 0 || !eqs(c, c.r(c.get(j, "visible")), "false") { 1 } else { 0 })
+    put32(mut c, at + 104, if eqs(c, c.r(c.get(j, "draggable")), "true") { 1 } else { 0 })
+    let rs = c.r(c.get(j, "rotationStyle"))
+    put32(mut c, at + 108, if eqs(c, rs, "left-right") { 1 } else { if eqs(c, rs, "don't rotate") { 2 } else { 0 } })
+    put32(mut c, at + 112, t)
+    put32(mut c, at + 124, if t == 0 { 1 } else { 0 })
+    putf(mut c, at + 128, 1.0)
+    putf(mut c, at + 136, 66.66)
+    putf(mut c, at + 144, 100.0)
+    putf(mut c, at + 152, 100.0)
+    // 既定のペン色 #4C97FF 相当ではなく、HSV(66.66,100,100)=(0,0,1)
+    c.img.put_u32_le(at + 176, 0x3F80_0000)
+    c.img.put_u32_le(at + 180, 0x3F80_0000)
+    putrel(mut c, at + 184, g.vars)
+    put32(mut c, at + 188, g.cbase)
+    put32(mut c, at + 192, g.ccount)
+    put32(mut c, at + 196, 1)
+}
+
+/// 数値に変換した後の種類
+fn numk(m: u64) -> u64 { (m & 3) | (if (m & 60) != 0 { 1 } else { 0 }) | (if (m & 16) != 0 { 2 } else { 0 }) }
+
+fn grow(mut c: C, v: u64, m: u64) {
+    if (c.vs[v].m | m) != c.vs[v].m {
+        c.vs[v].m |= m
+        c.changed = true
+    }
+}
+
+/// 入れたあとの種類。storedが数値へ直すことがある
+fn kept(c: C, i: u64) -> u64 { c.ns[i].m | (if strung(c, i) { 1 } else { 0 }) }
+
+fn kinds(mut c: C) {
+    for i in 0..c.ns.len() {
+        let n = c.ns[i]
+        let m = n.m
+        match n.op {
+            .Var => { m = c.vs[n.a].m }
+            .Get => { m = c.vs[n.a].m | 8 }
+            .Arg => { m = c.params[n.a].m }
+            .Add | .Sub => {
+                let a = numk(c.ns[n.a].m)
+                let b = numk(c.ns[n.b].m)
+                m = 3 | (if (a & b & 2) != 0 { 4 } else { 0 })
+            }
+            .Mul => {
+                let a = numk(c.ns[n.a].m)
+                let b = numk(c.ns[n.b].m)
+                let ka = c.ns[n.a].op == Op.Num && c.ns[n.a].f != 0.0
+                let kb = c.ns[n.b].op == Op.Num && c.ns[n.b].f != 0.0
+                m = 3 | (if ((a & 2) != 0 && !kb) || ((b & 2) != 0 && !ka) { 4 } else { 0 })
+            }
+            .Div => {
+                let a = numk(c.ns[n.a].m)
+                let kb = c.ns[n.b].op == Op.Num && c.ns[n.b].f != 0.0 && c.ns[n.b].f.abs() != std.f64.INFINITY
+                m = if kb { a | 2 } else { 7 }
+            }
+            .Mod | .Sqrt | .Asin | .Acos | .Ln | .Log | .Tan => { m = 7 }
+            .Sin | .Cos => { m = if (numk(c.ns[n.a].m) & 2) != 0 { 5 } else { 1 } }
+            .Round | .Floor | .Ceil | .Abs => { m = numk(c.ns[n.a].m) }
+            .Atan => { m = 1 }
+            .Exp | .Pow10 => { m = 3 }
+            .Call => { call_kinds(mut c, n.a) }
+            _ => {}
+        }
+        if m != n.m {
+            c.ns[i].m = m
+            c.changed = true
+        }
+    }
+    for i in 1..c.ss.len() {
+        let s = c.ss[i]
+        if s.op is .Set | .Push { grow(mut c, s.a, kept(c, s.b)) }
+        if s.op is .Insert | .Replace { grow(mut c, s.a, kept(c, s.c)) }
+        if s.op == Sp.For { grow(mut c, s.a, 1) }
+        if s.op == Sp.Call { call_kinds(mut c, s.a) }
+    }
+}
+
+fn call_kinds(mut c: C, k: u64) {
+    let p = c.ps[c.args[k]]
+    for i in 0..p.an {
+        let m = kept(c, c.args[k + 1 + i])
+        let q = p.a0 + i
+        if (c.params[q].m | m) != c.params[q].m {
+            c.params[q].m |= m
+            c.changed = true
+        }
+    }
+}
+
+/// bail: 速い数値計算がNaN(=やり直しの合図)を出しうるか。imp: 2回評価してはいけないものを含むか
+fn flags(mut c: C) {
+    for i in 0..c.ns.len() {
+        let n = c.ns[i]
+        let b = false
+        let p = false
+        match n.op {
+            .Var | .Arg | .X | .Y => { b = (n.m & 60) != 0 }
+            .Get => {
+                b = true
+                p = c.imp[n.b]
+            }
+            .Add | .Sub | .Mul | .Div | .Mod => {
+                b = c.bail[n.a] || c.bail[n.b] || (n.m & 4) != 0
+                p = c.imp[n.a] || c.imp[n.b]
+            }
+            .Round | .Abs | .Floor | .Ceil | .Sqrt | .Sin | .Cos | .Tan | .Asin | .Acos | .Atan | .Ln | .Log | .Exp | .Pow10 => {
+                b = c.bail[n.a] || (n.m & 4) != 0
+                p = c.imp[n.a]
+            }
+            .Lt | .Gt | .Eq | .And | .Or => { p = c.imp[n.a] || c.imp[n.b] }
+            .Not => { p = c.imp[n.a] }
+            .Join | .Letter | .Contains | .ColorTouch | .Of | .StrLen | .Touching | .TouchColor | .Dist | .Has | .Find | .Contents | .Current | .Days | .Loud | .UserId | .LastKey => { p = true }
+            .Key => { p = !(c.ns[n.a].op is .Str | .Num) }
+            .Random | .Call => {
+                p = true
+                b = true
+            }
+            _ => {}
+        }
+        // 一時変数へ出した文字列や真偽値は、f64で読むとNaNになる
+        c.bail.push(b || (p && !plain_number(c, i)))
+        c.imp.push(p)
+    }
+}
+
+/// 文の列が中断しうるか。各文のyも更新する
+fn yields(mut c: C, head: u64, warp: bool, me: u64) -> bool {
+    let any = false
+    let i = head
+    while i != 0 {
+        let s = c.ss[i]
+        let y = false
+        match s.op {
+            .If => {
+                let a = yields(mut c, s.b, warp, me)
+                let b = yields(mut c, s.c, warp, me)
+                y = a || b
+            }
+            .Repeat | .Forever | .While => {
+                let a = yields(mut c, s.b, warp, me)
+                y = a || !warp
+            }
+            .Until => {
+                let a = yields(mut c, s.b, warp, me)
+                y = a || !warp || s.c == 1
+            }
+            .For => {
+                let a = yields(mut c, s.c, warp, me)
+                y = a || !warp
+            }
+            .Wait | .WaitUntil | .BroadcastWait | .Ask | .SoundWait | .SayFor | .Glide | .BackdropWait | .Edge | .SoundEffect | .Vol => { y = true }
+            .Call => {
+                let q = c.args[s.a]
+                y = c.ps[q].y || (!warp && q == me)
+            }
+            _ => {}
+        }
+        c.ss[i].y = y
+        any = any || y
+        i = s.nx
+    }
+    any
+}

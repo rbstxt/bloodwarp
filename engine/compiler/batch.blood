@@ -1,0 +1,278 @@
+/// 数値だけの文が続くところを、検査なしでまとめて計算する。
+///
+/// 書く変数は写しのローカルへ向け、途中で見た値をすべて足し合わせて(acc)、最後に1回だけNaNを調べる。
+/// NaNでなければ写しを本物へ移し、NaNなら写しを捨てて、いつもの厳密な文の列を最初から実行する。
+/// 書く変数が少ないifは両側を計算してからselectで選ぶので、予測しにくい分岐も減る。
+/// 数値以外の値はf64で読むと必ずNaNで、ここで使う演算はNaNを伝えるので、見落としはない。
+namespace bwc
+
+const NO: u64 = 100000
+
+/// 数値の式の手間。ここで扱えない式なら大きな値。topは、必ず評価される場所か(割り算やリストは分岐の片側では計算しない)
+fn pure_num(c: C, i: u64, top: bool) -> u64 {
+    if c.imp[i] { return NO }
+    let n = c.ns[i]
+    if n.op == Op.Num { return 0 }
+    if n.op == Op.Str {
+        let r = c.strs[n.a].r
+        return if number(c, r).ok || zero_text(c, r) { 0 } else { NO }
+    }
+    if n.op is .Var | .Arg { return if (n.m & 3) != 0 { 0 } else { NO } }
+    if n.op is .Add | .Sub | .Mul { return 1 + pure_num(c, n.a, top) + pure_num(c, n.b, top) }
+    if n.op is .Abs | .Floor | .Ceil { return 1 + pure_num(c, n.a, top) }
+    if n.op == Op.Round { return 6 + pure_num(c, n.a, top) }
+    if n.op == Op.Len { return 1 }
+    if !top { return NO }
+    if n.op == Op.Div { return 4 + pure_num(c, n.a, top) + pure_num(c, n.b, top) }
+    if n.op == Op.Sqrt { return 4 + pure_num(c, n.a, top) }
+    NO
+}
+
+/// 条件の手間
+fn pure_cond(c: C, i: u64, top: bool) -> u64 {
+    if c.imp[i] { return NO }
+    let n = c.ns[i]
+    if n.op is .And | .Or { return 1 + pure_cond(c, n.a, top) + pure_cond(c, n.b, top) }
+    if n.op == Op.Not { return 1 + pure_cond(c, n.a, top) }
+    if n.op is .Lt | .Gt | .Eq {
+        if c.ns[n.a].op == Op.Str || c.ns[n.b].op == Op.Str { return NO }
+        return 1 + pure_num(c, n.a, top) + pure_num(c, n.b, top)
+    }
+    NO
+}
+
+/// 1つの文の手間
+fn pure_stmt(c: C, s: S, top: bool) -> u64 {
+    if s.op == Sp.Set {
+        if c.ns[s.b].op == Op.Str { return NO }
+        return 1 + pure_num(c, s.b, top)
+    }
+    if s.op != Sp.If || s.y { return NO }
+    let sum = 2 + pure_cond(c, s.a, top)
+    let sides = [s.b, s.c]
+    for k in 0..2 {
+        let i = sides[k]
+        while i != 0 && sum < NO {
+            sum += pure_stmt(c, c.ss[i], false)
+            i = c.ss[i].nx
+        }
+    }
+    sum
+}
+
+/// NaN検査がいくつ減るか
+fn checks(c: C, i: u64) -> u64 {
+    let n = c.ns[i]
+    if n.op is .And | .Or { return checks(c, n.a) + checks(c, n.b) }
+    if n.op == Op.Not { return checks(c, n.a) }
+    if n.op is .Lt | .Gt | .Eq { return if c.bail[n.a] || c.bail[n.b] { 1 } else { 0 } }
+    if c.bail[i] { 1 } else { 0 }
+}
+
+/// 積まれた値をaccへ足す
+fn mix(mut c: C, acc: u64) {
+    c.get_(acc)
+    c.b(0xA0)
+    c.set_(acc)
+}
+
+/// 式iの値(ローカルtにもある)がNaNになりうるならaccへ足す。すでに確かめた変数・引数は足さない
+fn watch(mut c: C, i: u64, t: u64, acc: u64, mut seen: Vec<bool>) {
+    let n = c.ns[i]
+    if is_leaf(n.op) {
+        if small(n.m) { return }
+        let k = if n.op == Op.Var { n.a } else { c.vs.len() + n.a }
+        if k < seen.len() {
+            if seen[k] { return }
+            seen[k] = true
+        }
+    } else {
+        if !c.bail[i] { return }
+    }
+    c.get_(t)
+    mix(mut c, acc)
+}
+
+/// 条件を検査なしで計算してi32を積む
+fn quick_cond(mut c: C, i: u64, acc: u64, mut seen: Vec<bool>) {
+    let n = c.ns[i]
+    if n.op == Op.Not {
+        quick_cond(mut c, n.a, acc, mut seen)
+        c.b(0x45)
+        return
+    }
+    if n.op is .And | .Or {
+        quick_cond(mut c, n.a, acc, mut seen)
+        quick_cond(mut c, n.b, acc, mut seen)
+        c.b(if n.op == Op.And { 0x71 } else { 0x72 })
+        return
+    }
+    let x = local(mut c, TD)
+    let y = local(mut c, TD)
+    nf(mut c, n.a)
+    c.set_(x)
+    nf(mut c, n.b)
+    c.set_(y)
+    watch(mut c, n.a, x, acc, mut seen)
+    watch(mut c, n.b, y, acc, mut seen)
+    c.get_(x)
+    c.get_(y)
+    c.b(if n.op == Op.Eq { 0x61 } else { if n.op == Op.Lt { 0x63 } else { 0x64 } })
+    free(mut c, TD, x)
+    free(mut c, TD, y)
+}
+
+fn quick_list(mut c: C, head: u64, stop: u64, acc: u64, mut seen: Vec<bool>) {
+    let i = head
+    while i != stop {
+        let s = c.ss[i]
+        if s.op == Sp.Set {
+            nf(mut c, s.b)
+            c.set_(c.loc[s.a])
+            let n = c.ns[s.b]
+            if n.op == Op.Var {
+                // 写すだけならどんな値でも同じビットを入れればよい
+                seen[s.a] = seen[n.a]
+            } else {
+                if n.op != Op.Num { watch(mut c, s.b, c.loc[s.a], acc, mut seen) }
+                seen[s.a] = true
+            }
+        } else {
+            quick_if(mut c, s, acc, mut seen)
+        }
+        i = s.nx
+    }
+}
+
+fn quick_if(mut c: C, s: S, acc: u64, mut seen: Vec<bool>) {
+    let ma = Vec.filled<u64>(c.vs.len() + 1, 0)
+    let mb = Vec.filled<u64>(c.vs.len() + 1, 0)
+    walk(c, s.b, mut ma)
+    walk(c, s.c, mut mb)
+    let k = local(mut c, TI)
+    quick_cond(mut c, s.a, acc, mut seen)
+    c.set_(k)
+    let sa = seen.clone()
+    let sb = seen.clone()
+    let wide: u64 = 0
+    for i in 0..c.vs.len() { if ((ma[i] | mb[i]) & 2) != 0 { wide += 1 } }
+    if wide > 2 {
+        // selectは結果どうしを一列につないで待たせるので、書く変数が多いときは分岐予測に任せる
+        c.get_(k)
+        c.b(0x04)
+        c.b(0x40)
+        quick_list(mut c, s.b, 0, acc, mut sa)
+        if s.c != 0 {
+            c.b(0x05)
+            quick_list(mut c, s.c, 0, acc, mut sb)
+        }
+        c.b(0x0B)
+        for i in 0..seen.len() { seen[i] = sa[i] && sb[i] }
+        free(mut c, TI, k)
+        return
+    }
+    let old = shadow(mut c, ma)
+    quick_list(mut c, s.b, 0, acc, mut sa)
+    let a = unshadow(mut c, ma, old)
+    let _ = shadow(mut c, mb)
+    quick_list(mut c, s.c, 0, acc, mut sb)
+    let b = unshadow(mut c, mb, old)
+    for i in 0..c.vs.len() {
+        if ((ma[i] | mb[i]) & 2) != 0 {
+            c.get_(a[i])
+            c.get_(b[i])
+            c.get_(k)
+            c.b(0x1B)
+            c.set_(old[i])
+        }
+    }
+    for i in 0..seen.len() { seen[i] = sa[i] && sb[i] }
+    free(mut c, TI, k)
+}
+
+/// headから始まる、まとめて計算できる文の列の終わり(その次の文)。まとめる値打ちがなければheadを返す
+pub fn batch_end(c: C, head: u64) -> u64 {
+    if c.sm || c.cold || c.solo { return head }
+    let i = head
+    let sum: u64 = 0
+    let gain: u64 = 0
+    while i != 0 {
+        let s = c.ss[i]
+        let k = pure_stmt(c, s, true)
+        if s.op == Sp.If && k > 90 { break }
+        if sum + k > 160 { break }
+        sum += k
+        gain += if s.op == Sp.If { 3 } else { if c.ns[s.b].op == Op.Num { 0 } else { checks(c, s.b) } }
+        i = s.nx
+    }
+    if gain < 3 { head } else { i }
+}
+
+pub fn batch(mut c: C, head: u64, stop: u64) {
+    // 列だけを切り出す
+    let last = head
+    while c.ss[last].nx != stop { last = c.ss[last].nx }
+    c.ss[last].nx = 0
+    let m = Vec.filled<u64>(c.vs.len() + 1, 0)
+    walk(c, head, mut m)
+    for i in 0..c.vs.len() {
+        if (m[i] & 3) != 0 && (c.have[i] & 1) == 0 {
+            read(mut c, i)
+            c.b(0x1A)
+        }
+    }
+    let acc = local(mut c, TD)
+    c.f64(0.0)
+    c.set_(acc)
+    let old = shadow(mut c, m)
+    let seen = Vec.filled<bool>(c.vs.len() + 256, false)
+    quick_list(mut c, head, 0, acc, mut seen)
+    let new = unshadow(mut c, m, old)
+    c.get_(acc)
+    c.get_(acc)
+    c.b(0x62)
+    c.b(0x04)
+    c.b(0x40)
+    c.nest += 1
+    c.solo = true
+    list_of(mut c, head)
+    c.solo = false
+    c.nest -= 1
+    c.b(0x05)
+    for i in 0..c.vs.len() {
+        if (m[i] & 2) != 0 {
+            c.get_(new[i])
+            c.set_(old[i])
+            c.have[i] |= 5
+        }
+    }
+    c.b(0x0B)
+    free(mut c, TD, acc)
+    c.ss[last].nx = stop
+}
+
+/// 条件だけをまとめて計算する。値打ちがなければfalseを返して何も出さない
+pub fn batch_cond(mut c: C, i: u64) -> bool {
+    if c.cold || c.solo || pure_cond(c, i, true) > 40 || checks(c, i) < 2 { return false }
+    let acc = local(mut c, TD)
+    let r = local(mut c, TI)
+    c.f64(0.0)
+    c.set_(acc)
+    let seen = Vec.filled<bool>(c.vs.len() + 256, false)
+    quick_cond(mut c, i, acc, mut seen)
+    c.set_(r)
+    c.get_(acc)
+    c.get_(acc)
+    c.b(0x62)
+    c.b(0x04)
+    c.b(0x40)
+    c.cold = true
+    cond(mut c, i)
+    c.cold = false
+    c.set_(r)
+    c.b(0x0B)
+    c.get_(r)
+    free(mut c, TD, acc)
+    free(mut c, TI, r)
+    true
+}

@@ -1,0 +1,14 @@
+{
+  // 公開用。静的ファイルは tools/site.mjs が out/site に集める
+  "$schema": "https://unpkg.com/wrangler@4.172.1/config-schema.json",
+  "name": "bloodwarp",
+  "account_id": "06a22facf684f7266a7e1722c236cd18",
+  "main": "worker/index.js",
+  "compatibility_date": "2026-12-22",
+  "routes": [{ "pattern": "bloodwarp.1zworks.com", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false,
+  "assets": { "directory": "out/site" },
+  // どの作品を開いたかを残さないため、呼び出しログは無効にする
+  "observability": { "enabled": true, "logs": { "invocation_logs": false } }
+}

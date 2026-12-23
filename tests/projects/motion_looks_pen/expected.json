@@ -1,0 +1,112 @@
+{
+  "frames": 8,
+  "state": [
+    {
+      "name": "Stage",
+      "clone": false,
+      "x": 0,
+      "y": 0,
+      "vars": [],
+      "lists": []
+    },
+    {
+      "name": "tester",
+      "clone": false,
+      "x": 100,
+      "y": 100,
+      "vars": [
+        [
+          "out:costume_name_number",
+          2
+        ],
+        [
+          "out:costume_name_name",
+          "dot"
+        ],
+        [
+          "out:costume_num1_number",
+          1
+        ],
+        [
+          "out:costume_num1_name",
+          "box"
+        ],
+        [
+          "out:costume_str2_number",
+          2
+        ],
+        [
+          "out:costume_str2_name",
+          "dot"
+        ],
+        [
+          "out:costume_missing_number",
+          2
+        ],
+        [
+          "out:size_huge",
+          10000
+        ],
+        [
+          "out:size_negative",
+          100
+        ],
+        [
+          "out:size_zero",
+          100
+        ],
+        [
+          "out:fence_far_x",
+          240
+        ],
+        [
+          "out:fence_far_y",
+          -180
+        ],
+        [
+          "out:nan_x",
+          0
+        ],
+        [
+          "out:nan_y",
+          -180
+        ],
+        [
+          "out:after_move_x",
+          240
+        ],
+        [
+          "out:after_move_dir",
+          90
+        ],
+        [
+          "out:after_bounce_x",
+          238
+        ],
+        [
+          "out:after_bounce_dir",
+          -90
+        ],
+        [
+          "out:touching_edge",
+          false
+        ],
+        [
+          "out:touching_mouse",
+          false
+        ],
+        [
+          "out:final_x",
+          100
+        ],
+        [
+          "out:final_y",
+          100
+        ]
+      ],
+      "lists": []
+    }
+  ],
+  "capturedWith": "TurboWarp pinned tools/ref",
+  "seed": 1234567
+}

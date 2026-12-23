@@ -1,0 +1,93 @@
+/// 共有する型。Cがコンパイル1回分の全状態。
+namespace bwc
+
+/// JSONのテープ。kind: 0 null 1 true 2 false 3 number 4 string 5 array 6 object 7 未解析の配列
+@derive(Copy)
+pub struct J { k: u64, s: u64, e: u64, nx: u64 }
+
+/// ソースのバイト範囲
+@derive(Copy)
+pub struct R { s: u64, e: u64 }
+
+@derive(Copy, Eq)
+pub enum Op {
+    Num, Str, Arg, Var, Get, Len, Has, Find, Contents,
+    Add, Sub, Mul, Div, Mod, Round, Abs, Floor, Ceil, Sqrt, Sin, Cos, Tan, Asin, Acos, Atan, Ln, Log, Exp, Pow10,
+    Lt, Gt, Eq, And, Or, Not, True, Join, Letter, StrLen, Contains, Random,
+    X, Y, Dir, Size, CosNum, CosName, BackNum, BackName, Timer, MouseX, MouseY, MouseDown, Key, Answer, User, Days, Current,
+    Touching, TouchColor, ColorTouch, Dist, Of, Loud, Volume, LastKey, Online, UserId, Call, Tmp
+}
+
+/// 値の種類のビット: 1 有限 2 無限 4 NaN 8 空文字 16 その他の文字列 32 真偽値
+@derive(Copy)
+pub struct N { op: Op, m: u64, a: u64, b: u64, c: u64, f: f64 }
+
+@derive(Copy, Eq)
+pub enum Sp {
+    Set, Push, Del, DelAll, Insert, Replace, If, Repeat, Forever, Until, While, For, Wait, WaitUntil, StopAll, StopOthers, StopThis,
+    Goto, Move, Dir, Bounce, RotStyle, GotoMenu, Towards, Glide, Costume, NextCostume, Backdrop, BackdropWait, Effect, EffectAdd, EffectsClear,
+    Size, SizeAdd, Show, Hide, Layer, Say, SayFor, Clone, DeleteClone, Broadcast, BroadcastWait, TimerReset, Ask, Drag,
+    PenClear, PenDown, PenUp, PenStamp, PenSize, PenSizeAdd, PenColor, PenParam, PenParamAdd,
+    Sound, SoundWait, SoundStop, SoundEffect, SoundEffectsClear, Vol, Monitor, Call, Return, Edge
+}
+
+/// 文。y: 実行を中断しうるか。nx: 次の文(0で終わり)
+@derive(Copy)
+pub struct S { op: Sp, a: u64, b: u64, c: u64, d: u64, y: bool, nx: u64 }
+
+@derive(Copy)
+pub struct V { t: u64, id: R, name: R, list: bool, off: u64, m: u64, init: u64, keep: bool, nogen: bool }
+
+@derive(Copy)
+pub struct Target { j: u64, stage: bool, vars: u64, size: u64, at: u64, clonable: bool, cbase: u64, ccount: u64, def: u64 }
+
+@derive(Copy)
+pub struct Param { name: R, m: u64, keep: bool }
+
+@derive(Copy)
+pub struct P { t: u64, def: u64, ids: u64, defs: u64, code: R, warp: bool, a0: u64, an: u64, body: u64, y: bool, ret: bool, fidx: u64, frame: u64 }
+
+/// hat: 0 flag 1 key 2 broadcast 3 clone 4 click 5 backdrop 6 greater
+@derive(Copy)
+pub struct Script { t: u64, hat: u64, arg: R, body: u64, y: bool, frame: u64 }
+
+@derive(Copy)
+pub struct Slot { h: u64, tag: u64, r: R, v: u64 }
+
+@derive(Copy)
+pub struct Str { r: R, at: u64 }
+
+@derive(Copy)
+pub struct Fix { pos: u64, nest: u64, place: u64, label: u64 }
+
+@derive(Copy)
+pub struct ListData { v: u64, at: u64, n: u64, num: bool }
+
+pub struct C {
+    src: Vec<u8>, js: Vec<J>, tab: Vec<Slot>, used: u64,
+    ns: Vec<N>, ss: Vec<S>, vs: Vec<V>, ts: Vec<Target>, ps: Vec<P>, params: Vec<Param>, args: Vec<u64>, scripts: Vec<Script>, strs: Vec<Str>, lists: Vec<ListData>,
+    t: u64, p: u64, warp: bool, timer: bool, changed: bool, conflict: bool,
+    bail: Vec<bool>, imp: Vec<bool>,
+    img: Vec<u8>, imgrel: Vec<u64>, names: u64,
+    o: Vec<u8>, rel: Vec<u64>, code: Vec<u8>, coderel: Vec<u64>, nfun: u64,
+    lt: Vec<u8>, fi: Vec<u64>, fl: Vec<u64>, fd: Vec<u64>, np: u64, vl: u64, ti: Vec<u64>, tl: Vec<u64>, td: Vec<u64>,
+    sm: bool, st: u64, slots: u64, nest: u64, labels: u64, places: Vec<u64>, starts: Vec<u64>, fixes: Vec<Fix>, inproc: bool, retv: bool,
+    have: Vec<u64>, loc: Vec<u64>, locd: Vec<u64>, cold: bool, solo: bool, again: u64, mods: Vec<bool>, acc: Vec<bool>,
+    types: Vec<Vec<u8>>, ftypes: Vec<u64>,
+    info: Vec<u8>, inforel: Vec<u64>, unsup: Vec<R>
+}
+
+pub const NONE: u64 = 0xFFFF_FFFF_FFFF
+pub const TAG_BOOL: u64 = 0xFFF9_0000_0000_0000
+pub const TAG_STR: u64 = 0xFFFA_0000_0000_0000
+
+pub fn C.new(move src: Vec<u8>) -> C {
+    C { src: move src, js: [], tab: Vec.filled<Slot>(4096, Slot { h: 0, tag: 0, r: R { s: 0, e: 0 }, v: 0 }), used: 0,
+        ns: [], ss: [], vs: [], ts: [], ps: [], params: [], args: [], scripts: [], strs: [], lists: [],
+        t: 0, p: NONE, warp: false, timer: false, changed: false, conflict: false, bail: [], imp: [],
+        img: [], imgrel: [], names: 0, o: [], rel: [], code: [], coderel: [], nfun: 0,
+        lt: [], fi: [], fl: [], fd: [], np: 0, vl: 0, ti: [], tl: [], td: [],
+        sm: false, st: 0, slots: 0, nest: 0, labels: 0, places: [], starts: [], fixes: [], inproc: false, retv: false,
+        have: [], loc: [], locd: [], cold: false, solo: false, again: NONE, mods: [], acc: [],
+        types: [], ftypes: [], info: [], inforel: [], unsup: [] }
+}

@@ -1,0 +1,424 @@
+{
+  "frames": 4,
+  "state": [
+    {
+      "name": "Stage",
+      "clone": false,
+      "x": 0,
+      "y": 0,
+      "vars": [],
+      "lists": []
+    },
+    {
+      "name": "tester",
+      "clone": false,
+      "x": 0,
+      "y": 0,
+      "vars": [
+        [
+          "out:add:nan",
+          0
+        ],
+        [
+          "out:mul:nan",
+          0
+        ],
+        [
+          "out:add:inf",
+          {
+            "$number": "Infinity"
+          }
+        ],
+        [
+          "out:mul:inf",
+          {
+            "$number": "Infinity"
+          }
+        ],
+        [
+          "out:add:ninf",
+          {
+            "$number": "-Infinity"
+          }
+        ],
+        [
+          "out:mul:ninf",
+          {
+            "$number": "-Infinity"
+          }
+        ],
+        [
+          "out:add:negzero",
+          0
+        ],
+        [
+          "out:mul:negzero",
+          {
+            "$number": "-0"
+          }
+        ],
+        [
+          "out:add:empty",
+          0
+        ],
+        [
+          "out:mul:empty",
+          0
+        ],
+        [
+          "out:add:space",
+          0
+        ],
+        [
+          "out:mul:space",
+          0
+        ],
+        [
+          "out:add:hex",
+          16
+        ],
+        [
+          "out:mul:hex",
+          32
+        ],
+        [
+          "out:add:exp",
+          1000
+        ],
+        [
+          "out:mul:exp",
+          2000
+        ],
+        [
+          "out:add:big",
+          9007199254740992
+        ],
+        [
+          "out:mul:big",
+          18014398509481984
+        ],
+        [
+          "out:add:booltrue",
+          0
+        ],
+        [
+          "out:mul:booltrue",
+          0
+        ],
+        [
+          "out:add:boolfalse",
+          0
+        ],
+        [
+          "out:mul:boolfalse",
+          0
+        ],
+        [
+          "out:add:boolean-true",
+          1
+        ],
+        [
+          "out:add:boolean-false",
+          0
+        ],
+        [
+          "out:mul:boolean-true",
+          2
+        ],
+        [
+          "out:mul:boolean-false",
+          0
+        ],
+        [
+          "out:join:boolean-true",
+          "true"
+        ],
+        [
+          "out:join:boolean-false",
+          "false"
+        ],
+        [
+          "out:div-zero-zero",
+          {
+            "$number": "NaN"
+          }
+        ],
+        [
+          "out:div-one-zero",
+          {
+            "$number": "Infinity"
+          }
+        ],
+        [
+          "out:div-negzero-one",
+          {
+            "$number": "-0"
+          }
+        ],
+        [
+          "out:div-inf-inf",
+          {
+            "$number": "NaN"
+          }
+        ],
+        [
+          "out:mod-neg",
+          2
+        ],
+        [
+          "out:mod-neg2",
+          -2
+        ],
+        [
+          "out:mod-zero",
+          {
+            "$number": "NaN"
+          }
+        ],
+        [
+          "out:mod-fraction",
+          1
+        ],
+        [
+          "out:mod-nan",
+          0
+        ],
+        [
+          "out:round-half",
+          1
+        ],
+        [
+          "out:round-neghalf",
+          {
+            "$number": "-0"
+          }
+        ],
+        [
+          "out:round-25",
+          3
+        ],
+        [
+          "out:round-big",
+          4503599627370496
+        ],
+        [
+          "out:round-nan",
+          0
+        ],
+        [
+          "out:random-int",
+          0
+        ],
+        [
+          "out:random-float",
+          0
+        ],
+        [
+          "out:random-reversed",
+          0
+        ],
+        [
+          "out:random-hex",
+          0
+        ],
+        [
+          "out:math:abs:-3.5",
+          3.5
+        ],
+        [
+          "out:math:floor:-3.5",
+          -4
+        ],
+        [
+          "out:math:ceiling:-3.5",
+          -3
+        ],
+        [
+          "out:math:sqrt:-1",
+          {
+            "$number": "NaN"
+          }
+        ],
+        [
+          "out:math:sqrt:Infinity",
+          {
+            "$number": "Infinity"
+          }
+        ],
+        [
+          "out:math:sin:90",
+          1
+        ],
+        [
+          "out:math:sin:1e10",
+          -0.9848077562
+        ],
+        [
+          "out:math:cos:180",
+          -1
+        ],
+        [
+          "out:math:tan:90",
+          {
+            "$number": "Infinity"
+          }
+        ],
+        [
+          "out:math:asin:2",
+          {
+            "$number": "NaN"
+          }
+        ],
+        [
+          "out:math:acos:-2",
+          {
+            "$number": "NaN"
+          }
+        ],
+        [
+          "out:math:atan:Infinity",
+          90
+        ],
+        [
+          "out:math:ln:0",
+          {
+            "$number": "-Infinity"
+          }
+        ],
+        [
+          "out:math:ln:-1",
+          {
+            "$number": "NaN"
+          }
+        ],
+        [
+          "out:math:log:0",
+          {
+            "$number": "-Infinity"
+          }
+        ],
+        [
+          "out:math:log:100",
+          2
+        ],
+        [
+          "out:math:e ^:2",
+          7.38905609893065
+        ],
+        [
+          "out:math:e ^:Infinity",
+          {
+            "$number": "Infinity"
+          }
+        ],
+        [
+          "out:math:10 ^:3",
+          1000
+        ],
+        [
+          "out:math:10 ^:-Infinity",
+          0
+        ],
+        [
+          "out:join",
+          "a1e+21"
+        ],
+        [
+          "out:join-empty",
+          "-0"
+        ],
+        [
+          "out:letter-zero",
+          ""
+        ],
+        [
+          "out:letter-neg",
+          ""
+        ],
+        [
+          "out:letter-frac",
+          "a"
+        ],
+        [
+          "out:letter-nan",
+          ""
+        ],
+        [
+          "out:letter-inf",
+          ""
+        ],
+        [
+          "out:letter-str",
+          "b"
+        ],
+        [
+          "out:letter-big",
+          ""
+        ],
+        [
+          "out:length-empty",
+          0
+        ],
+        [
+          "out:length-space",
+          1
+        ],
+        [
+          "out:length-unicode",
+          3
+        ],
+        [
+          "out:length-0x",
+          4
+        ],
+        [
+          "out:contains-case",
+          true
+        ],
+        [
+          "out:contains-case2",
+          true
+        ],
+        [
+          "out:contains-empty",
+          true
+        ],
+        [
+          "out:contains-space",
+          false
+        ],
+        [
+          "out:contains-num",
+          true
+        ],
+        [
+          "out:not-empty",
+          true
+        ],
+        [
+          "out:not-zero-string",
+          true
+        ],
+        [
+          "out:not-false-string",
+          true
+        ],
+        [
+          "out:not-space",
+          false
+        ],
+        [
+          "out:and-mixed",
+          false
+        ],
+        [
+          "out:or-mixed",
+          true
+        ]
+      ],
+      "lists": []
+    }
+  ],
+  "capturedWith": "TurboWarp pinned tools/ref",
+  "seed": 1234567
+}

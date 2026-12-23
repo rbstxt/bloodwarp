@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<!-- Costumes are SVG files written by anyone: nothing in them may run or load anything. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' blob: data: https://projects.scratch.mit.edu https://assets.scratch.mit.edu; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Bloodwarp</title>
+<link rel="icon" href="/assets/icon.svg">
+<style>
+:root {
+    color-scheme: light;
+    --ink: #17202a;
+    --muted: #687386;
+    --line: #d7dde7;
+    --panel: #ffffff;
+    --accent: #0f9d8f;
+    --accent-dark: #08766c;
+    --danger: #d94b4b;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; min-height: 100%; background: #eef2f6; color: var(--ink); font: 14px/1.35 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+button, input { font: inherit; }
+#player { min-height: 100vh; display: grid; grid-template-rows: auto 1fr auto; }
+.toolbar { display: flex; align-items: center; gap: 8px; padding: 10px 12px; background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.tool-button { border: 1px solid var(--line); background: #f8fafc; color: var(--ink); min-width: 36px; height: 32px; border-radius: 7px; padding: 0 10px; cursor: pointer; }
+.tool-button:hover { border-color: #aeb8c7; background: #f1f5f9; }
+.tool-button.active { background: #d8f3ef; border-color: var(--accent); color: var(--accent-dark); }
+#flag { color: #117a37; font-weight: 700; }
+#stop { color: var(--danger); font-weight: 700; }
+.project-entry { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.project-entry input[type=text] { width: 190px; height: 32px; border: 1px solid var(--line); border-radius: 7px; padding: 0 8px; }
+.file-label { cursor: pointer; color: var(--muted); text-decoration: underline; }
+.file-label input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.file-label:focus-within { outline: 2px solid var(--accent); }
+.stage-area { display: grid; place-items: center; padding: 18px; min-height: 0; }
+.stage-box { --aspect: 1.3333; position: relative; width: min(100%, calc((100vh - 130px) * var(--aspect)), calc(960px)); aspect-ratio: var(--aspect); background: #fff; border-radius: 4px; box-shadow: 0 0 0 1px #b9c2cf, 0 8px 28px rgb(30 41 59 / 0.13); overflow: hidden; touch-action: none; display: grid; place-items: center; }
+.stage-box:fullscreen { width: 100vw; height: 100vh; border-radius: 0; background: #000; }
+canvas { display: block; touch-action: none; background: #fff; }
+.monitor-layer { position: absolute; transform-origin: 0 0; pointer-events: none; }
+.cover { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 24px; background: rgb(255 255 255 / .92); text-align: center; }
+.cover[hidden], .cover [hidden] { display: none; }
+.cover-text { max-width: 42em; overflow-wrap: anywhere; }
+.cover.failed .cover-text { color: var(--danger); }
+.cover-bar { width: min(260px, 70%); accent-color: var(--accent); }
+.cover-start { border: 0; border-radius: 50%; width: 76px; height: 76px; font-size: 30px; color: #fff; background: #1f9d4d; cursor: pointer; }
+.cover-start:hover { background: #17803d; }
+[data-notice] { color: var(--danger); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ask-box { position: absolute; left: 8px; right: 8px; bottom: 8px; display: flex; gap: 7px; align-items: center; background: rgb(255 255 255 / 0.94); border: 1px solid #9ca8ba; border-radius: 8px; padding: 7px; box-shadow: 0 3px 12px rgb(0 0 0 / .12); }
+.ask-box[hidden] { display: none; }
+.ask-question { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #293241; }
+.ask-input { flex: 1; min-width: 60px; border: 1px solid var(--line); border-radius: 6px; height: 30px; padding: 0 8px; }
+.ask-submit { border: 0; border-radius: 6px; background: var(--accent); color: white; height: 30px; min-width: 30px; }
+.statusbar { display: flex; align-items: center; gap: 16px; padding: 6px 12px; color: var(--muted); background: var(--panel); border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+.statusbar label { display: flex; align-items: center; gap: 5px; margin-left: auto; white-space: nowrap; }
+
+/* Monitors follow Scratch's compact white/orange visual language. */
+.bw-monitor { position: absolute; pointer-events: auto; display: flex; align-items: center; gap: 4px; min-width: 76px; max-width: 45%; min-height: 20px; padding: 2px 3px; border: 1px solid rgb(0 0 0 / .3); border-radius: 4px; background: rgb(230 240 255 / .94); box-shadow: 0 1px 2px rgb(0 0 0 / .2); font-size: 11px; line-height: 1.2; color: #222; overflow: hidden; }
+.bw-monitor-label { padding: 2px 5px; background: rgb(255 255 255 / .7); border-radius: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bw-monitor-value { min-width: 28px; padding: 2px 5px; text-align: center; color: white; background: #ff8c1a; border-radius: 2px; font-weight: 600; }
+.bw-monitor-slider { width: 72px; height: 12px; accent-color: #ff8c1a; }
+.bw-monitor-large { justify-content: center; min-width: 70px; padding: 7px 10px; background: rgb(230 240 255 / .94); }
+.bw-monitor-large-value { color: white; background: #ff8c1a; border-radius: 3px; padding: 3px 10px; font-size: 18px; font-weight: 600; }
+.bw-monitor-list { display: block; width: 110px; height: 110px; max-width: 55%; padding: 0; background: rgb(230 240 255 / .96); overflow: hidden; }
+.bw-monitor-list-title { background: #ff8c1a; color: white; text-align: center; font-weight: 600; padding: 2px 4px; }
+.bw-monitor-list-rows { position: relative; height: calc(100% - 19px); overflow-y: auto; }
+.bw-monitor-list-space { width: 1px; }
+.bw-monitor-list-row { position: absolute; left: 0; right: 0; display: grid; grid-template-columns: minmax(20px, max-content) 1fr; height: 16px; border-bottom: 1px solid rgb(0 0 0 / .12); }
+.bw-monitor-list-row span:first-child { text-align: right; color: #686868; padding-right: 4px; background: rgb(255 255 255 / .55); }
+.bw-monitor-list-row span:last-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding-left: 4px; }
+@media (max-width: 620px) {
+    .project-entry { margin-left: 0; width: 100%; }
+    .stage-area { padding: 8px; }
+    .stage-box { width: 100%; }
+}
+</style>
+</head>
+<body>
+<div id="player">
+    <header class="toolbar">
+        <button class="tool-button" id="flag" data-flag title="開始" aria-label="開始">▶</button>
+        <button class="tool-button" id="stop" data-stop title="停止" aria-label="停止">■</button>
+        <button class="tool-button" data-turbo title="ターボモード" aria-label="ターボモード">⚡</button>
+        <button class="tool-button" data-fullscreen title="全画面" aria-label="全画面">⛶</button>
+        <div class="project-entry">
+            <input type="text" data-project-id placeholder="作品のIDかURL" aria-label="作品のIDかURL">
+            <button class="tool-button" data-load>読み込む</button>
+            <label class="file-label">sb3ファイルを開く<input type="file" data-project-file accept=".sb3,application/zip"></label>
+        </div>
+    </header>
+    <main class="stage-area">
+        <div class="stage-box">
+            <canvas width="480" height="360"></canvas>
+            <div class="monitor-layer"></div>
+            <div class="ask-box" hidden>
+                <span class="ask-question"></span>
+                <input class="ask-input" autocomplete="off">
+                <button class="ask-submit" title="答える" aria-label="答える">✓</button>
+            </div>
+            <div class="cover">
+                <button class="cover-start" aria-label="開始" hidden>▶</button>
+                <div class="cover-text" role="status"></div>
+                <progress class="cover-bar" max="1" hidden></progress>
+            </div>
+        </div>
+    </main>
+    <footer class="statusbar">
+        <span><b data-fps>0</b> fps</span>
+        <span><b data-cpu>0.00</b> ms / フレーム</span>
+        <span data-notice></span>
+        <label><input type="checkbox" data-interpolation> 動きの補間</label>
+    </footer>
+</div>
+<script type="module" src="./host/player.js"></script>
+</body>
+</html>

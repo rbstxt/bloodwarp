@@ -1,0 +1,6 @@
+Package {
+    name: "bwc"
+    version: "0.1.0"
+    entry: "bwc.root"
+    ffi: Ffi { symbols: ["bwc_*", "blood_alloc"] }
+}

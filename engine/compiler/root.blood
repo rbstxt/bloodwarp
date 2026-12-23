@@ -1,0 +1,119 @@
+/// wasmとして外に出す入口。結果はblood_allocで確保した領域に置き、番地だけを渡す。
+namespace bwc
+
+extern service Heap {
+    fn alloc(n: u32, align: u32) -> u32 = "blood_alloc";
+}
+
+fn rd(a: u32) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(a.to_u64()).read() }
+fn wr(a: u32, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(a.to_u64()).write(v) }
+
+/// バイト列を確保した領域へ写す
+fn keep(v: Vec<u8>) -> u32 needs { std.Unsafe, Heap } {
+    let p = Heap.alloc(v.len().to_u32() + 16, 16)
+    let d: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw<u8>(p.to_u64())
+    let w: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw<u64>(p.to_u64())
+    let n = v.len() / 8
+    for i in 0..n {
+        let k = i * 8
+        let lo = v[k].to_u64() | v[k + 1].to_u64() << 8 | v[k + 2].to_u64() << 16 | v[k + 3].to_u64() << 24
+        w.write_at(i, lo | v[k + 4].to_u64() << 32 | v[k + 5].to_u64() << 40 | v[k + 6].to_u64() << 48 | v[k + 7].to_u64() << 56)
+    }
+    for i in (n * 8)..v.len() { d.write_at(i, v[i]) }
+    p
+}
+
+fn keep_words(v: Vec<u64>) -> u32 needs { std.Unsafe, Heap } {
+    let p = Heap.alloc(v.len().to_u32() * 4 + 16, 16)
+    for i in 0..v.len() { wr(p + i.to_u32() * 4, v[i].to_u32()) }
+    p
+}
+
+@export("bwc_alloc")
+pub fn bwc_alloc(n: u32) -> u32 { provide { Heap } { Heap.alloc(n + 16, 16) } }
+
+/// project.jsonを最後まで変換する。番地は0起点で、emitが底上げする
+@export("bwc_parse")
+pub fn bwc_parse(ptr: u32, len: u32) -> u32 {
+    provide { std.Unsafe, Heap } {
+        let src: Vec<u8> = Vec.with_capacity(len.to_u64() + len.to_u64() / 4 + 4096)
+        let s: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw<u8>(ptr.to_u64())
+        for i in 0..len.to_u64() { src.push(s.add(i).read()) }
+        src.push(' ')
+        let c = C.new(move src)
+        // 空文字は必ず0番
+        let e = lit(mut c, "")
+        let _ = str_id(mut c, e)
+        front(mut c)
+        analyze(mut c)
+        let m = emit(mut c)
+        write_info(mut c)
+        let x = Heap.alloc(64, 16)
+        wr(x, keep(m))
+        wr(x + 4, m.len().to_u32())
+        wr(x + 8, keep(c.img))
+        wr(x + 12, c.img.len().to_u32())
+        wr(x + 16, keep(c.info))
+        wr(x + 20, c.info.len().to_u32())
+        wr(x + 24, 0)
+        wr(x + 28, 0)
+        wr(x + 32, keep_words(c.coderel))
+        wr(x + 36, c.coderel.len().to_u32())
+        wr(x + 40, keep_words(c.imgrel))
+        wr(x + 44, c.imgrel.len().to_u32())
+        wr(x + 48, keep_words(c.inforel))
+        wr(x + 52, c.inforel.len().to_u32())
+        x
+    }
+}
+
+@export("bwc_size")
+pub fn bwc_size(ctx: u32) -> u32 { provide { std.Unsafe } { rd(ctx + 12) } }
+
+/// 番地をbaseだけ底上げする。戻り値はctx自身(先頭8語が結果)
+@export("bwc_emit")
+pub fn bwc_emit(ctx: u32, base: u32) -> u32 {
+    provide { std.Unsafe } {
+        let code = rd(ctx)
+        let t = rd(ctx + 32)
+        for i in 0..rd(ctx + 36) {
+            let at = code + rd(t + i * 4)
+            let v: u64 = 0
+            for k in 0..5u32 { v |= (std.ffi.Ptr.from_raw<u8>((at + k).to_u64()).read().to_u64() & 127) << (k * 7).to_u64() }
+            v += base.to_u64()
+            for k in 0..5u32 {
+                let q = std.ffi.MutPtr.from_raw<u8>((at + k).to_u64())
+                q.write((q.read() & 128) | ((v >> (k * 7).to_u64()) & 127).to_u8())
+            }
+        }
+        let img = rd(ctx + 8)
+        t = rd(ctx + 40)
+        for i in 0..rd(ctx + 44) {
+            let at = img + rd(t + i * 4)
+            wr(at, rd(at) + base)
+        }
+        let info = rd(ctx + 16)
+        t = rd(ctx + 48)
+        for i in 0..rd(ctx + 52) {
+            let at = info + rd(t + i * 4)
+            let v: u32 = 0
+            for k in 0..10u32 {
+                let x = std.ffi.Ptr.from_raw<u8>((at + k).to_u64()).read()
+                if x != ' ' { v = v * 10 + (x - '0').to_u32() }
+            }
+            let o: Vec<u8> = []
+            pad(mut o, (v + base).to_u64())
+            for k in 0..10u32 { std.ffi.MutPtr.from_raw<u8>((at + k).to_u64()).write(o[k.to_u64()]) }
+        }
+        ctx
+    }
+}
+
+@export("bwc_root")
+pub fn root(x: u32) -> u32 {
+    if x == 1 {
+        let c = bwc_parse(bwc_alloc(1), 1)
+        return bwc_size(bwc_emit(c, 0))
+    }
+    x
+}

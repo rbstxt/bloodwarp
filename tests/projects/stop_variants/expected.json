@@ -1,0 +1,40 @@
+{
+  "frames": 10,
+  "state": [
+    {
+      "name": "Stage",
+      "clone": false,
+      "x": 0,
+      "y": 0,
+      "vars": [],
+      "lists": []
+    },
+    {
+      "name": "tester",
+      "clone": false,
+      "x": 0,
+      "y": 0,
+      "vars": [
+        [
+          "out:stopthis_before",
+          1
+        ],
+        [
+          "out:stopthis_after",
+          0
+        ],
+        [
+          "out:otherloop",
+          3
+        ],
+        [
+          "out:stopother_done",
+          1
+        ]
+      ],
+      "lists": []
+    }
+  ],
+  "capturedWith": "TurboWarp pinned tools/ref",
+  "seed": 1234567
+}

@@ -1,0 +1,62 @@
+name: CI
+on:
+  push: { branches: [main] }
+  pull_request:
+  workflow_dispatch:
+permissions: { contents: read }
+concurrency: { group: "ci-${{ github.ref }}", cancel-in-progress: true }
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: Install Blood and the linker
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy clang lld
+          gh release download v0.0.19 -R anomalyco/blood -p blood-0.0.19-linux-x86_64.tar.gz -p SHA256SUMS.txt -D "$RUNNER_TEMP/blood"
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version 0.0.19 --archive "$RUNNER_TEMP/blood/blood-0.0.19-linux-x86_64.tar.gz" --checksums "$RUNNER_TEMP/blood/SHA256SUMS.txt"
+      - run: sh build.sh
+      - run: node tests/rt/run.mjs
+      - run: node tests/host/run.mjs
+      - run: node tools/site.mjs
+      - uses: actions/upload-artifact@v4
+        with: { name: wasm, path: dist, if-no-files-found: error }
+
+  # Random projects, run by TurboWarp and by the compiler.
+  fuzz:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix: { args: ["2024 300 30", "31 120 60", "5 400 40 num", "777 400 40 num"] }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v4
+        with: { name: wasm, path: dist }
+      - run: sh tools/ref/setup.sh && node tools/ref/build-node.mjs
+      - run: node engine/compiler/test/fuzz.mjs ${{ matrix.args }}
+
+  # Small projects in a browser, against results saved from TurboWarp.
+  browser:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v4
+        with: { name: wasm, path: dist }
+      - run: npm ci --ignore-scripts --no-audit --no-fund && npx playwright-core install --with-deps --only-shell chromium
+        working-directory: tools/ref
+      - run: node tools/conform/micro.mjs --engine bw
+      - run: node tools/conform/player.mjs

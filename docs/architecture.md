@@ -1,0 +1,132 @@
+# Bloodwarp architecture and contracts
+
+Bloodwarp runs Scratch projects in the browser. It must behave exactly like TurboWarp (compiler on, default options) and be much faster, first for pen/stamp movie projects and pen 3D engines (`tools/corpus/projects.json`).
+
+```
+project.json ──> engine/compiler (Blood → bwc.wasm) ──> project.wasm + static image + info JSON
+                                                            │ imports memory
+web/host (JS: loader, scheduler, IO, audio) ── engine/rt (Blood → rt.wasm, owns the memory)
+                                                            │ command buffer in memory
+web/render (JS + WebGL2) <──────────────────────────────────┘
+```
+
+The source of truth for behaviour is TurboWarp at the pinned commits in `tools/ref/vendor/` (run `sh tools/ref/setup.sh`). When this file and TurboWarp disagree about *behaviour*, TurboWarp wins; when they disagree about *layout or names*, this file wins.
+
+## Ownership (edit only your paths)
+
+| Path | Role |
+|---|---|
+| `engine/compiler/` | project.json → IR → types → wasm. |
+| `engine/rt/` | values, strings, lists, math, target state, pen commands, GC. |
+| `web/render/` | WebGL2 renderer. |
+| `web/host/`, `web/index.html` | loader, scheduler, input, audio, monitors, player page. |
+| `tools/conform/`, `tests/` | micro projects, comparison with TurboWarp, benchmarks. |
+| `docs/architecture.md` | contracts. Changes go through the lead. |
+
+## Values
+
+A value is a 64-bit word (`i64` in wasm), NaN-boxed:
+
+- Any word below `0xFFF9_0000_0000_0000` (unsigned) is an `f64`. NaN is `0x7FF8…0` or `0xFFF8…0`.
+- `0xFFF9_0000_0000_0000 | b` is a boolean (b = 0/1).
+- `0xFFFA_0000_0000_0000 | p` is a string; `p` is the 32-bit address of a string object.
+
+String object (16-byte header, 8-aligned, immutable): `+0 u32 len` (UTF-16 units), `+4 u32 numState` (0 unknown, 1 `num` valid, 2 JS `Number(s)` is NaN), `+8 f64 num`, `+16 u16[len]`.
+A string whose text is exactly the JS text of a finite number (`String(Number(s)) === s`, and not "-0") may be replaced by that number, except where it can reach `switch costume/backdrop` in a project that has such a string as a costume name (a string means name lookup first, a number means index). The runtime never makes this replacement; only the compiler does, on project data.
+
+List header (16 bytes, 8-aligned): `+0 u32 data`, `+4 u32 len`, `+8 u32 cap`, `+12 u32 flags`. Elements are values, 8 bytes each. flags bit 0 (`ALLNUM`): every element is an f64 that is not NaN. Whoever writes a tagged value or NaN clears it; clear() sets it. flags bit 1 (`STATIC`): data lies in the static image; never free it, clear the bit when the list is reallocated. There is no length limit (compiled TurboWarp has none).
+
+Generated code reads and writes list data and variables directly.
+
+## Target struct (256 bytes, 8-aligned)
+
+```
++0 x f64   +8 y f64   +16 direction f64   +24 size f64   +32 volume f64
++40 effects f64[7]: color fisheye whirl pixelate mosaic brightness ghost
++96 costume i32 (0-based in the sprite)  +100 visible i32  +104 draggable i32  +108 rotationStyle i32 (0 all around, 1 left-right, 2 don't rotate)
++112 spriteIndex i32 (index in info.targets)  +116 cloneId i32 (0 = original)  +120 penDown i32  +124 isStage i32
++128 penSize f64 (default 1)  +136 penColor f64 (66.66)  +144 penSaturation f64 (100)  +152 penBrightness f64 (100)  +160 penTransparency f64 (0)
++168 penRGBA f32[4] (r,g,b premultiplied by a, then a)
++184 vars u32 (address of this target's variable block)  +188 costumeBase i32 (global id of costume 0)  +192 costumeCount i32
++196 dirty i32 (set to 1 whenever anything visible changes)  +200.. private to engine/rt (fence cache etc.)
+```
+
+Costume metrics table (address `rt_metrics(count)`, written by the host once costumes are measured), 32 bytes per global costume id: `f64 width, height, centerX, centerY` in Scratch units (skin size and rotation centre).
+
+## IO block (address `rt_io()`, 512 bytes)
+
+```
++0 mouseX f64  +8 mouseY f64  +16 mouseDown i32  +20 redraw i32 (redrawRequested)
++24 timer f64 (seconds, updated once per frame like TurboWarp)  +32 stageWidth f64  +40 stageHeight f64
++48 fencing i32  +52 miscLimits i32  +56 highQualityPen i32  +60 turbo i32
++64 username value  +72 answer value  +80 loudness f64  +88 currentMSecs f64 (constant during a step)  +96 frameStart f64 (Date.now ms when stepThreads started)
++128 keys u8[256]: index = char code of the upper-case letter/digit/symbol, 32 space, 128 left, 129 up, 130 right, 131 down, 132 enter, 133 backspace, 134 delete, 135 shift, 136 caps lock, 137 scroll lock, 138 control, 139 escape, 140 insert, 141 home, 142 end, 143 page up, 144 page down, 0 any
+```
+
+## Pen command buffer (address `rt_cmd()`)
+
+```
++0 lines ptr  +4 lineCount  +8 lineCap      line  = 10 f32 (r,g,b,a premultiplied; thickness; length; x0; -y0; dx; -dy) — TurboWarp's PenSkin attribute layout before renderQuality scaling
++12 stamps ptr +16 stampCount +20 stampCap  stamp = 16 f32 (globalCostumeId, x, y, direction, size, rotationStyle, color, fisheye, whirl, pixelate, mosaic, brightness, ghost, 0, 0, 0) (raw Scratch effect values)
++24 runs ptr  +28 runCount  +32 runCap      run   = 3 u32 (kind 0 line / 1 stamp, first, count), in draw order
++36 cleared i32 (1: clear the pen layer before the runs)  +40 lastKind i32 (-1 none)
+```
+
+`pen_clear` empties the buffer and sets `cleared`. The renderer consumes it once per frame (or before a colour readback), then calls `rt_cmd_reset()`.
+
+## rt.wasm exports
+
+`v` = i64 value, `l` = list header address, `T` = target address, addresses are i32.
+
+- Memory: `memory`, `rt_init()`, `rt_alloc(bytes) -> ptr` (16-aligned, zeroed), `rt_free(ptr)`, `rt_io()`, `rt_cmd()`, `rt_cmd_reset()`, `rt_cmd_grow(kind)`, `rt_metrics(count) -> ptr`.
+- Strings for JS: `rt_str(units) -> v` (allocates; JS fills the u16 data), then usable everywhere.
+- Casts (TurboWarp `cast.js`/`jsexecute.js` semantics): `rt_num(v)->f64` (NaN→0), `rt_num_nan(v)->f64` (plain JS Number), `rt_bool(v)->i32`, `rt_string(v)->v`.
+- Compare: `rt_eq(v,v)->i32`, `rt_lt(v,v)`, `rt_gt(v,v)`.
+- Text: `rt_join(v,v)->v`, `rt_letter(f64 index, v)->v`, `rt_length(v)->f64`, `rt_contains(v,v)->i32`.
+- Math: `rt_mod(f64,f64)`, `rt_round(f64)`, `rt_sin/cos/tan` (degrees, TurboWarp rounding), `rt_asin/acos/atan` (degrees), `rt_ln/log/exp/pow10`, `rt_random(r f64 in [0,1), a v, b v) -> f64`.
+- Lists: `rt_list_get(l, idx v)->v`, `rt_list_push(l,v)`, `rt_list_insert(l,idx v,v)`, `rt_list_replace(l,idx v,v)`, `rt_list_delete(l,idx v)`, `rt_list_clear(l)`, `rt_list_find(l,v)->f64` (1-based, 0 = absent), `rt_list_has(l,v)->i32`, `rt_list_string(l)->v`, `rt_list_grow(l,minCap)`, `rt_list_copy(dst l, src l)`. Index values may be "last", "random", "all" exactly as in TurboWarp.
+- Targets: `rt_goto(T,x,y)`, `rt_set_x`, `rt_set_y`, `rt_dir(T,f64)`, `rt_size(T,f64)`, `rt_costume(T,v)`, `rt_costume_index(T,f64 0-based)`, `rt_effect_set(T,i32 effect,f64)`, `rt_effect_change`, `rt_effects_clear(T)`, `rt_show(T,i32)`, `rt_rotation_style(T,i32)`, `rt_move(T,f64 steps)`, `rt_bounce(T)`. Fencing, clamping and wrap rules as in `rendered-target.js` / `getFencedPositionOfDrawable`.
+- Pen: `rt_pen_clear()`, `rt_pen_down(T)`, `rt_pen_up(T)`, `rt_pen_size(T,f64)`, `rt_pen_size_change`, `rt_pen_color(T,v)`, `rt_pen_param(T,i32 0 color 1 saturation 2 brightness 3 transparency,f64)`, `rt_pen_param_change`, `rt_pen_stamp(T)`. Moving with the pen down emits a line, as TurboWarp's pen extension does.
+- Costume names for `rt_costume(T,v)`: `rt_costume_names(base i32, count i32, ptr to count values)`, called by the host per sprite.
+- GC: `rt_root_add(ptr,bytes)`, `rt_root_remove(ptr)`: 8-aligned ranges of words that may hold values. `rt_list_root(l)`, `rt_list_unroot(l)`. `rt_gc_maybe()` is called by the host between frames only; it may move strings and must update every rooted word.
+
+All of these are callable from JS and from generated code. They must not trap on any input.
+
+## Compiler: bwc.wasm
+
+`bwc_alloc(n)->ptr`, `bwc_parse(ptr,len)->ctx` (UTF-8 project.json), `bwc_size(ctx)->bytes` of the static image, `bwc_emit(ctx, base)->res`. The host allocates `base = rt_alloc(size)`, copies the image there, instantiates the module.
+`res` = 8 u32: `wasm ptr,len, image ptr,len, info ptr,len, error ptr,len` (texts are UTF-8).
+
+The generated module imports `rt.*` (every rt export it needs, plus `rt.memory`) and `h.*` (below), and exports `run(func i32, T i32, frame i32) -> i32`.
+
+Status returned by `run`: 0 finished, 1 yielded (runnable), 2 waiting (runnable, but does not count as active in the sequencer loop).
+A frame is `rt_alloc(frameSize)` bytes, zeroed: `+0 i32 state`, `+4 i32 child frame`, `+8 i32` private, 8-byte slots from `+16`. Generated code allocates, roots and frees children. The host roots the top frame, and when a thread stops early it walks the `+4` chain, calling `rt_root_remove` and `rt_free` on each. `"frame": 0` means the script never yields; pass 0.
+Retiring from nested calls unwinds inside the generated module; `run` just returns 0.
+
+### info JSON
+
+```
+{ "config": {"framerate":30,"turbo":false,"hq":false,"interpolation":false,"maxClones":300,"fencing":true,"miscLimits":true,"width":480,"height":360},
+  "targets": [{"name","isStage","ptr","vars","varsSize","layerOrder","currentCostume","costumes":[{"name","md5ext","dataFormat","cx","cy","res"}],"costumeBase",
+               "sounds":[{"name","md5ext","dataFormat","rate","sampleCount"}],"variables":[{"id","name","addr"}],"lists":[{"id","name","addr"}],"volume","tempo"}],
+  "scripts": [{"target":0,"hat":"flag|key|broadcast|clone|click|backdrop|greater","arg":"...","func":3,"frame":64}],
+  "monitors": [ ...verbatim project.json monitors without list values... ] }
+```
+
+A sprite's variables and list headers sit in one block `[vars, vars+varsSize)`: scalars first, then list headers. A clone gets a new block: scalars copied, lists deep-copied with `rt_list_copy`; `T.vars` points at it. Generated code addresses sprite-local variables through `T.vars`, stage variables at constant addresses.
+
+### Host imports (`h.*`)
+
+`now()->f64` (ms, Date.now), `days()->f64` (days since 2000), `random()->f64`, `key(v)->i32`, `broadcast(T,v,wait i32)->i32` (handle), `busy(handle)->i32` (a thread status: 0 finished, 1 running, 2 everything waited for is itself waiting, or a promise-style wait), `ask(T,v)->i32` (handle), `clone(T,v)`, `delete_clone(T)->i32` (1 if it was a clone), `stop_others(T)`, `stop_all()`, `touching(T,v)->i32`, `touching_color(T,v)->i32`, `color_touching(T,v,v)->i32`, `distance(T,v)->f64`, `goto(T,v)`, `towards(T,v)`, `backdrop(T,v,wait)->i32`, `sound(T,v,wait)->i32` (handle), `sound_stop()`, `sound_effect(T,i32 0 pitch 1 pan,f64,i32 change)`, `sound_effects_clear(T)`, `volume(T,f64,i32 change)`, `of(v object, v property, T)->v`, `layer(T,i32 0 front 1 back 2 forward by,f64)`, `monitor(T,v id,i32 visible)`, `say(T,v,i32 think)`, `drag(T,i32)`, `current(i32)->f64` (year month date dayofweek hour minute second), `timer_reset()`, `sleep(f64 seconds)->i32` (handle), `unsay(T,v)`, `last_key()->v`, `loudness()->f64`, `online()->i32`, `user_id()->v`.
+
+## Scheduler (host)
+
+A port of `sequencer.js` `stepThreads` + `runtime.js` `_step`/`startHats` for compiled threads: same thread order, restart rules, `WORK_TIME`, `redrawRequested`, turbo, edge-activated hats, clone and stop semantics.
+
+## Test page API
+
+`web/index.html?headless` exposes `window.ref` with the same methods as `tools/ref/page.js` (`load(id,{virtual,seed})`, `flag`, `step(n,{gpu,budget})`, `key`, `mouse`, `shot`, `state`), so `node tools/ref/run.mjs --page web/index.html ...` drives either engine. With `virtual: true` both use the same virtual clock and `Math.random` sequence.
+
+## Building
+
+Blood 0.0.19 (`~/.blood/bin/blood`), a wasm-capable clang in `BLOOD_CC` and `wasm-ld` on PATH. `sh build.sh` builds every wasm into `dist/`.

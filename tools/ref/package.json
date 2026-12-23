@@ -1,0 +1,43 @@
+{
+  "name": "bloodwarp-ref",
+  "private": true,
+  "type": "module",
+  "description": "\u6bd4\u8f03\u5bfe\u8c61: \u672c\u7269\u306eTurboWarp\uff08\u56fa\u5b9a\u30b3\u30df\u30c3\u30c8\uff09\u3092\u30d6\u30e9\u30a6\u30b6\u3067\u52d5\u304b\u3057\u3066\u8a08\u6e2c\u3059\u308b",
+  "dependencies": {
+    "@turbowarp/ancient-hull.js": "^0.2.13",
+    "@turbowarp/json": "^0.1.2",
+    "@turbowarp/jszip": "^4.0.0",
+    "@turbowarp/nanolog": "^0.2.0",
+    "@turbowarp/sb3fix": "^0.6.0",
+    "@turbowarp/scratch-storage": "2.2.0",
+    "@turbowarp/scratch-svg-renderer": "1.1.0",
+    "@turbowarp/startaudiocontext": "^1.0.0",
+    "@vernier/godirect": "1.5.0",
+    "ajv": "8.20.0",
+    "atob": "2.1.2",
+    "btoa": "1.2.1",
+    "buffer": "^6.0.3",
+    "canvas-toBlob": "1.0.0",
+    "decode-html": "2.0.0",
+    "diff-match-patch": "1.0.4",
+    "events": "^3.3.0",
+    "format-message": "6.2.1",
+    "grapheme-breaker": "0.3.2",
+    "htmlparser2": "3.10.0",
+    "linebreak": "0.3.0",
+    "pify": "4.0.1",
+    "scratch-sb1-converter": "0.2.7",
+    "scratch-translate-extension-languages": "^1.0.7",
+    "text-encoding": "0.7.0",
+    "twgl.js": "4.4.0",
+    "util": "^0.12.5",
+    "uuid": "8.3.2"
+  },
+  "devDependencies": {
+    "esbuild": "0.27.2",
+    "playwright-core": "1.56.1"
+  },
+  "overrides": {
+    "scratch-render-fonts": "1.0.262"
+  }
+}

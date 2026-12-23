@@ -1,0 +1,60 @@
+{
+  "frames": 10,
+  "state": [
+    {
+      "name": "Stage",
+      "clone": false,
+      "x": 0,
+      "y": 0,
+      "vars": [],
+      "lists": []
+    },
+    {
+      "name": "tester",
+      "clone": false,
+      "x": 0,
+      "y": 0,
+      "vars": [
+        [
+          "out:plain_order",
+          "0sender|receiver|"
+        ],
+        [
+          "out:plain_receiver_frame_timer",
+          0
+        ],
+        [
+          "out:wait_order",
+          "0receiver-before|receiver-after|sender|"
+        ],
+        [
+          "out:wait_sender_timer",
+          0.101
+        ],
+        [
+          "out:wait_receiver_timer",
+          0.101
+        ],
+        [
+          "out:timer_zero",
+          0
+        ],
+        [
+          "out:timer_after_wait0",
+          0.034
+        ],
+        [
+          "out:timer_after_waitneg",
+          0.068
+        ],
+        [
+          "out:timer_after_wait006",
+          0.135
+        ]
+      ],
+      "lists": []
+    }
+  ],
+  "capturedWith": "TurboWarp pinned tools/ref",
+  "seed": 1234567
+}

@@ -1,0 +1,835 @@
+/// project.jsonのブロックからIRを作る。形はTurboWarpのirgen.jsに合わせる。
+namespace bwc
+
+const T_NAME: u64 = 1
+const T_CAST: u64 = 2
+const T_STR: u64 = 3
+const T_CONF: u64 = 4
+
+fn tg(t: u64, k: u64) -> u64 { 16 + t * 8 + k }
+
+pub fn node(mut c: C, op: Op, m: u64, a: u64, b: u64) -> u64 {
+    c.ns.push(N { op: op, m: m, a: a, b: b, c: 0, f: 0.0 })
+    c.ns.len() - 1
+}
+
+pub fn num(mut c: C, v: f64) -> u64 {
+    c.ns.push(N { op: .Num, m: if v.abs() == std.f64.INFINITY { 2 } else { 1 }, a: 0, b: 0, c: 0, f: v })
+    c.ns.len() - 1
+}
+
+pub fn str_id(mut c: C, r: R) -> u64 {
+    let i = c.lookup(T_STR, r)
+    if i != NONE { return i }
+    c.strs.push(Str { r: r, at: 0 })
+    c.insert(T_STR, r, c.strs.len() - 1)
+    c.strs.len() - 1
+}
+
+pub fn strn(mut c: C, r: R) -> u64 {
+    let i = str_id(mut c, r)
+    node(mut c, .Str, if r.s == r.e { 8 } else { 16 }, i, 0)
+}
+
+/// createConstantInput
+pub fn konst(mut c: C, r: R, keep: bool) -> u64 {
+    let n = number(c, r)
+    if n.ok && n.canon && !(keep && c.lookup(T_NAME, r) != NONE) { return num(mut c, n.v) }
+    strn(mut c, r)
+}
+
+/// JSONの文字列・数値・真偽値の中身
+fn scalar(mut c: C, n: u64) -> R { if c.js[n].k == 4 { text(mut c, c.r(n)) } else { c.r(n) } }
+
+fn color(mut c: C, r: R) -> u64 {
+    let n = r.e - r.s
+    if (n == 7 || n == 4) && c.src[r.s] == '#' {
+        let v: u64 = 0
+        for i in (r.s + 1)..r.e {
+            let x = c.src[i]
+            let d: u64 = if x >= '0' && x <= '9' { (x - '0').to_u64() } else { if x >= 'a' && x <= 'f' { (x - 'a').to_u64() + 10 } else { if x >= 'A' && x <= 'F' { (x - 'A').to_u64() + 10 } else { return strn(mut c, r) } } }
+            v = if n == 7 { v * 16 + d } else { v * 256 + d * 17 }
+        }
+        return num(mut c, v.to_f64())
+    }
+    konst(mut c, r, true)
+}
+
+/// 変数・リストを探す。順番はTurboWarpの_descendVariableと同じ
+fn variable(mut c: C, id: R, name: R, list: bool) -> u64 {
+    let t = c.t
+    let a = c.lookup(tg(t, 1), id)
+    if a != NONE && c.vs[a].list == list { return a }
+    let b = c.lookup(tg(0, 1), id)
+    if b != NONE && c.vs[b].list == list { return b }
+    for i in 0..c.vs.len() { if c.vs[i].t == t && c.vs[i].list == list && eqr(c, c.vs[i].name, name) { return i } }
+    for i in 0..c.vs.len() { if c.vs[i].t == 0 && c.vs[i].list == list && eqr(c, c.vs[i].name, name) { return i } }
+    add_var(mut c, t, id, name, list, 0)
+}
+
+pub fn add_var(mut c: C, t: u64, id: R, name: R, list: bool, init: u64) -> u64 {
+    c.vs.push(V { t: t, id: id, name: name, list: list, off: 0, m: if init == 0 && !list { 1 } else { 0 }, init: init, keep: false, nogen: false })
+    c.insert(tg(t, 1), id, c.vs.len() - 1)
+    c.vs.len() - 1
+}
+
+fn field(mut c: C, b: u64, k: str) -> u64 { c.at(c.get(c.get(b, "fields"), k), 0) }
+
+fn fvar(mut c: C, b: u64, k: str, list: bool) -> u64 {
+    let f = c.get(c.get(b, "fields"), k)
+    let nn = c.at(f, 0)
+    let idn = c.at(f, 1)
+    let name = scalar(mut c, nn)
+    let id = if idn == 0 { name } else { c.r(idn) }
+    variable(mut c, id, name, list)
+}
+
+fn op_is(c: C, b: u64, k: str) -> bool { eqs(c, c.r(c.get(b, "opcode")), k) }
+
+fn unsupported(mut c: C, b: u64) {
+    let r = c.r(c.get(b, "opcode"))
+    for u in c.unsup { if eqr(c, u, r) { return } }
+    c.unsup.push(r)
+}
+
+pub fn block(c: C, id: R) -> u64 {
+    let b = c.lookup(tg(c.t, 0), id)
+    if b == NONE { 0 } else { b }
+}
+
+/// 入力。無い・壊れている場合はTurboWarpと同じく定数0
+fn ex(mut c: C, b: u64, k: str) -> u64 { input(mut c, c.get(c.get(b, "inputs"), k), false) }
+fn exk(mut c: C, b: u64, k: str) -> u64 { input(mut c, c.get(c.get(b, "inputs"), k), true) }
+
+fn input(mut c: C, arr: u64, keep: bool) -> u64 {
+    let v = c.at(arr, 1)
+    if v == 0 { return num(mut c, 0.0) }
+    if c.js[v].k == 4 {
+        let b = block(c, c.r(v))
+        if b == 0 { return num(mut c, 0.0) }
+        return expr(mut c, b, keep)
+    }
+    if c.js[v].k == 5 { return prim(mut c, v, keep) }
+    num(mut c, 0.0)
+}
+
+fn prim(mut c: C, v: u64, keep: bool) -> u64 {
+    let kind = number(c, c.r(c.at(v, 0))).v
+    let x = c.at(v, 1)
+    if kind == 12.0 || kind == 13.0 {
+        let name = scalar(mut c, x)
+        let list = kind == 13.0
+        let i = variable(mut c, c.r(c.at(v, 2)), name, list)
+        return node(mut c, if list { Op.Contents } else { Op.Var }, 24, i, 0)
+    }
+    if kind == 11.0 {
+        let i = c.lookup(T_CAST, c.r(c.at(v, 2)))
+        let r = scalar(mut c, if i == NONE { x } else { i })
+        return strn(mut c, r)
+    }
+    let r = scalar(mut c, x)
+    konst(mut c, r, keep || kind == 9.0)
+}
+
+fn two(mut c: C, op: Op, m: u64, b: u64, k1: str, k2: str) -> u64 {
+    let x = ex(mut c, b, k1)
+    let y = ex(mut c, b, k2)
+    node(mut c, op, m, x, y)
+}
+
+fn one(mut c: C, op: Op, m: u64, b: u64, k: str) -> u64 {
+    let x = ex(mut c, b, k)
+    node(mut c, op, m, x, 0)
+}
+
+fn lower(mut c: C, r0: R) -> R {
+    let r = text(mut c, r0)
+    let o: Vec<u8> = []
+    for i in r.s..r.e {
+        let x = c.src[i]
+        o.push(if x >= 'A' && x <= 'Z' { x + 32 } else { x })
+    }
+    add(mut c, o)
+}
+
+/// 引数名を後ろから探す。無ければNONE
+fn param(mut c: C, name: R) -> u64 {
+    if c.p == NONE { return NONE }
+    let p = c.ps[c.p]
+    let i = p.an
+    while i > 0 {
+        i -= 1
+        if eqr(c, c.params[p.a0 + i].name, name) { return p.a0 + i }
+    }
+    NONE
+}
+
+fn expr(mut c: C, b: u64, keep: bool) -> u64 {
+    let o = c.r(c.get(b, "opcode"))
+    let q = c.src[o.s]
+    if q == 'o' {
+        if eqs(c, o, "operator_add") { return two(mut c, .Add, 0, b, "NUM1", "NUM2") }
+        if eqs(c, o, "operator_subtract") { return two(mut c, .Sub, 0, b, "NUM1", "NUM2") }
+        if eqs(c, o, "operator_multiply") { return two(mut c, .Mul, 0, b, "NUM1", "NUM2") }
+        if eqs(c, o, "operator_divide") { return two(mut c, .Div, 0, b, "NUM1", "NUM2") }
+        if eqs(c, o, "operator_mod") { return two(mut c, .Mod, 0, b, "NUM1", "NUM2") }
+        if eqs(c, o, "operator_equals") { return two(mut c, .Eq, 32, b, "OPERAND1", "OPERAND2") }
+        if eqs(c, o, "operator_gt") { return two(mut c, .Gt, 32, b, "OPERAND1", "OPERAND2") }
+        if eqs(c, o, "operator_lt") { return two(mut c, .Lt, 32, b, "OPERAND1", "OPERAND2") }
+        if eqs(c, o, "operator_and") { return two(mut c, .And, 32, b, "OPERAND1", "OPERAND2") }
+        if eqs(c, o, "operator_or") { return two(mut c, .Or, 32, b, "OPERAND1", "OPERAND2") }
+        if eqs(c, o, "operator_not") { return one(mut c, .Not, 32, b, "OPERAND") }
+        if eqs(c, o, "operator_round") { return one(mut c, .Round, 0, b, "NUM") }
+        if eqs(c, o, "operator_join") { return two(mut c, .Join, 24, b, "STRING1", "STRING2") }
+        if eqs(c, o, "operator_letter_of") { return two(mut c, .Letter, 24, b, "LETTER", "STRING") }
+        if eqs(c, o, "operator_length") { return one(mut c, .StrLen, 1, b, "STRING") }
+        if eqs(c, o, "operator_contains") { return two(mut c, .Contains, 32, b, "STRING1", "STRING2") }
+        if eqs(c, o, "operator_random") {
+            let x = ex(mut c, b, "FROM")
+            let y = ex(mut c, b, "TO")
+            return node(mut c, .Random, 7, x, y)
+        }
+        if eqs(c, o, "operator_mathop") {
+            let f = lower(mut c, c.r(field(mut c, b, "OPERATOR")))
+            let names: Vec<str> = ["abs", "floor", "ceiling", "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "ln", "log", "e ^", "10 ^"]
+            let ops: Vec<Op> = [.Abs, .Floor, .Ceil, .Sqrt, .Sin, .Cos, .Tan, .Asin, .Acos, .Atan, .Ln, .Log, .Exp, .Pow10]
+            for i in 0..names.len() { if eqs(c, f, names[i]) { return one(mut c, ops[i], 0, b, "NUM") } }
+            return num(mut c, 0.0)
+        }
+    }
+    if q == 'a' {
+        let name = scalar(mut c, field(mut c, b, "VALUE"))
+        let i = param(mut c, name)
+        if i != NONE { return node(mut c, .Arg, 0, i, 0) }
+        let low = lower(mut c, name)
+        if eqs(c, o, "argument_reporter_boolean") && (eqs(c, low, "is compiled?") || eqs(c, low, "is turbowarp?")) { return node(mut c, .True, 32, 0, 0) }
+        if eqs(c, o, "argument_reporter_string_number") && eqs(c, low, "last key pressed") { return node(mut c, .LastKey, 24, 0, 0) }
+        return num(mut c, 0.0)
+    }
+    if q == 'd' {
+        if eqs(c, o, "data_variable") {
+            let v = fvar(mut c, b, "VARIABLE", false)
+            return node(mut c, .Var, 0, v, 0)
+        }
+        let l = fvar(mut c, b, "LIST", true)
+        if eqs(c, o, "data_itemoflist") {
+            let i = ex(mut c, b, "INDEX")
+            return node(mut c, .Get, 0, l, i)
+        }
+        if eqs(c, o, "data_lengthoflist") { return node(mut c, .Len, 1, l, 0) }
+        if eqs(c, o, "data_listcontents") { return node(mut c, .Contents, 24, l, 0) }
+        let i = ex(mut c, b, "ITEM")
+        if eqs(c, o, "data_itemnumoflist") { return node(mut c, .Find, 1, l, i) }
+        if eqs(c, o, "data_listcontainsitem") { return node(mut c, .Has, 32, l, i) }
+    }
+    if q == 'l' {
+        if eqs(c, o, "looks_size") { return node(mut c, .Size, 1, 0, 0) }
+        let num_ = eqs(c, c.r(field(mut c, b, "NUMBER_NAME")), "number")
+        if eqs(c, o, "looks_costumenumbername") { return node(mut c, if num_ { Op.CosNum } else { Op.CosName }, if num_ { 1 } else { 24 }, 0, 0) }
+        if eqs(c, o, "looks_backdropnumbername") { return node(mut c, if num_ { Op.BackNum } else { Op.BackName }, if num_ { 1 } else { 24 }, 0, 0) }
+    }
+    if q == 'm' {
+        if eqs(c, o, "motion_xposition") { return node(mut c, .X, 7, 0, 0) }
+        if eqs(c, o, "motion_yposition") { return node(mut c, .Y, 7, 0, 0) }
+        if eqs(c, o, "motion_direction") { return node(mut c, .Dir, 1, 0, 0) }
+    }
+    if q == 's' {
+        if eqs(c, o, "sensing_timer") {
+            c.timer = true
+            return node(mut c, .Timer, 1, 0, 0)
+        }
+        if eqs(c, o, "sensing_mousex") { return node(mut c, .MouseX, 1, 0, 0) }
+        if eqs(c, o, "sensing_mousey") { return node(mut c, .MouseY, 1, 0, 0) }
+        if eqs(c, o, "sensing_mousedown") { return node(mut c, .MouseDown, 32, 0, 0) }
+        if eqs(c, o, "sensing_keypressed") {
+            let k = exk(mut c, b, "KEY_OPTION")
+            return node(mut c, .Key, 32, k, 0)
+        }
+        if eqs(c, o, "sensing_answer") { return node(mut c, .Answer, 24, 0, 0) }
+        if eqs(c, o, "sensing_username") { return node(mut c, .User, 24, 0, 0) }
+        if eqs(c, o, "sensing_dayssince2000") { return node(mut c, .Days, 1, 0, 0) }
+        if eqs(c, o, "sensing_loudness") || eqs(c, o, "sensing_loud") { return node(mut c, .Loud, 1, 0, 0) }
+        if eqs(c, o, "sensing_online") { return node(mut c, .Online, 32, 0, 0) }
+        if eqs(c, o, "sensing_userid") { return node(mut c, .UserId, 24, 0, 0) }
+        if eqs(c, o, "sound_volume") { return node(mut c, .Volume, 1, 0, 0) }
+        if eqs(c, o, "sensing_touchingobject") { return one(mut c, .Touching, 32, b, "TOUCHINGOBJECTMENU") }
+        if eqs(c, o, "sensing_distanceto") { return one(mut c, .Dist, 1, b, "DISTANCETOMENU") }
+        if eqs(c, o, "sensing_touchingcolor") {
+            let x = colorin(mut c, b, "COLOR")
+            return node(mut c, .TouchColor, 32, x, 0)
+        }
+        if eqs(c, o, "sensing_coloristouchingcolor") {
+            let x = colorin(mut c, b, "COLOR2")
+            let y = colorin(mut c, b, "COLOR")
+            return node(mut c, .ColorTouch, 32, x, y)
+        }
+        if eqs(c, o, "sensing_current") {
+            let f = lower(mut c, c.r(field(mut c, b, "CURRENTMENU")))
+            let names: Vec<str> = ["year", "month", "date", "dayofweek", "hour", "minute", "second"]
+            for i in 0..names.len() { if eqs(c, f, names[i]) { return node(mut c, .Current, 1, i, 0) } }
+            return num(mut c, 0.0)
+        }
+        if eqs(c, o, "sensing_of") {
+            let x = ex(mut c, b, "OBJECT")
+            let y = strn(mut c, scalar(mut c, field(mut c, b, "PROPERTY")))
+            return node(mut c, .Of, 63, x, y)
+        }
+    }
+    if eqs(c, o, "procedures_call") {
+        let k = call(mut c, b)
+        if k == NONE { return num(mut c, 0.0) }
+        return node(mut c, .Call, 63, k, 0)
+    }
+    // メニューなど、フィールド1つだけのブロック
+    let f = c.get(b, "fields")
+    if f != 0 && c.js[f].nx > f + 1 {
+        let v = scalar(mut c, c.at(f + 2, 0))
+        return konst(mut c, v, keep || eqs(c, o, "sound_sounds_menu"))
+    }
+    unsupported(mut c, b)
+    num(mut c, 0.0)
+}
+
+fn colorin(mut c: C, b: u64, k: str) -> u64 {
+    let v = c.at(c.get(c.get(b, "inputs"), k), 1)
+    if v != 0 && c.js[v].k == 5 {
+        let r = scalar(mut c, c.at(v, 1))
+        let kind = number(c, c.r(c.at(v, 0))).v
+        if kind < 11.0 { return color(mut c, r) }
+    }
+    ex(mut c, b, k)
+}
+
+/// 呼び出しを登録し、c.argsの位置を返す。定義が無ければNONE。args: [手続き, 引数..]
+fn call(mut c: C, b: u64) -> u64 {
+    let mu = c.get(b, "mutation")
+    let code = c.r(c.get(mu, "proccode"))
+    let pr = c.lookup(tg(c.t, 2), code)
+    let df = c.lookup(tg(c.t, 3), code)
+    if pr == NONE || df == NONE { return NONE }
+    let warp = c.warp
+    if !warp {
+        let w = c.r(c.get(pr, "warp"))
+        warp = eqs(c, w, "true")
+    }
+    let p = proc(mut c, pr, df, code, warp)
+    let ids = c.ps[p].ids
+    let defs = c.ps[p].defs
+    let ins = c.get(b, "inputs")
+    let vals: Vec<u64> = []
+    for i in 0..c.ps[p].an {
+        let idr = c.r(c.at(ids, i))
+        let a: u64 = 0
+        // 入力のキーはsrc上の別の場所にあるので、バイト列で比べる
+        let k = ins + 1
+        while k < c.js[ins].nx {
+            if eqr(c, c.r(k), idr) { a = k + 1 }
+            k = c.js[k + 1].nx
+        }
+        let v = c.at(a, 1)
+        if v == 0 || c.js[v].k == 0 {
+            let d = c.at(defs, i)
+            vals.push(if d == 0 { num(mut c, 0.0) } else { konst(mut c, scalar(mut c, d), true) })
+        } else {
+            vals.push(input(mut c, a, true))
+        }
+    }
+    c.args.push(p)
+    let at = c.args.len() - 1
+    for v in vals { c.args.push(v) }
+    at
+}
+
+/// mutationの中のJSON文字列を解析したノード
+fn parsed(mut c: C, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    if c.js[n].k == 5 { return n }
+    let r = text(mut c, c.r(n))
+    if r.e == r.s { return 0 }
+    let at = c.js.len()
+    let _ = value(mut c, r.s, 9, 0)
+    at
+}
+
+fn proc(mut c: C, pr: u64, df: u64, code: R, warp: bool) -> u64 {
+    let key = tg(c.t, if warp { 5 } else { 4 })
+    let i = c.lookup(key, code)
+    if i != NONE { return i }
+    let names = parsed(mut c, c.get(pr, "argumentnames"))
+    let a0 = c.params.len()
+    let n = c.count(names)
+    for k in 0..n {
+        let r = scalar(mut c, c.at(names, k))
+        c.params.push(Param { name: r, m: 0, keep: false })
+    }
+    let ids = parsed(mut c, c.get(pr, "argumentids"))
+    let defs = parsed(mut c, c.get(pr, "argumentdefaults"))
+    c.ps.push(P { t: c.t, def: df, ids: ids, defs: defs, code: code, warp: warp, a0: a0, an: n, body: 0, y: false, ret: false, fidx: 0, frame: 0 })
+    c.insert(key, code, c.ps.len() - 1)
+    c.ps.len() - 1
+}
+
+fn stmt(mut c: C, op: Sp, a: u64, b: u64, x: u64) -> u64 {
+    c.ss.push(S { op: op, a: a, b: b, c: x, d: 0, y: false, nx: 0 })
+    c.ss.len() - 1
+}
+
+fn s0(mut c: C, op: Sp) -> u64 { stmt(mut c, op, 0, 0, 0) }
+
+fn s1(mut c: C, op: Sp, b: u64, k: str) -> u64 {
+    let x = ex(mut c, b, k)
+    stmt(mut c, op, x, 0, 0)
+}
+
+fn sub(mut c: C, b: u64, k: str) -> u64 {
+    let v = c.at(c.get(c.get(b, "inputs"), k), 1)
+    if v == 0 || c.js[v].k != 4 { return 0 }
+    stack(mut c, block(c, c.r(v)))
+}
+
+/// 文の列。先頭の番号を返す(空なら0)
+pub fn stack(mut c: C, b0: u64) -> u64 {
+    let b = b0
+    let head: u64 = 0
+    let last: u64 = 0
+    while b != 0 {
+        let s = statement(mut c, b)
+        if s != 0 {
+            if last == 0 { head = s } else { c.ss[last].nx = s }
+            last = s
+        }
+        let nx = c.get(b, "next")
+        b = if nx == 0 || c.js[nx].k != 4 { 0 } else { block(c, c.r(nx)) }
+    }
+    head
+}
+
+fn effect(mut c: C, b: u64) -> u64 {
+    let f = lower(mut c, c.r(field(mut c, b, "EFFECT")))
+    let names: Vec<str> = ["color", "fisheye", "whirl", "pixelate", "mosaic", "brightness", "ghost"]
+    for i in 0..names.len() { if eqs(c, f, names[i]) { return i } }
+    NONE
+}
+
+fn statement(mut c: C, b: u64) -> u64 {
+    let o = c.r(c.get(b, "opcode"))
+    let q = c.src[o.s]
+    if q == 'd' {
+        if eqs(c, o, "data_setvariableto") {
+            let v = fvar(mut c, b, "VARIABLE", false)
+            let x = exk(mut c, b, "VALUE")
+            return stmt(mut c, .Set, v, x, 0)
+        }
+        if eqs(c, o, "data_changevariableby") {
+            let v = fvar(mut c, b, "VARIABLE", false)
+            let l = node(mut c, .Var, 0, v, 0)
+            let r = ex(mut c, b, "VALUE")
+            let x = node(mut c, .Add, 0, l, r)
+            return stmt(mut c, .Set, v, x, 0)
+        }
+        if eqs(c, o, "data_showvariable") || eqs(c, o, "data_hidevariable") {
+            let v = fvar(mut c, b, "VARIABLE", false)
+            return monitor(mut c, v, eqs(c, o, "data_showvariable"))
+        }
+        let l = fvar(mut c, b, "LIST", true)
+        if eqs(c, o, "data_showlist") || eqs(c, o, "data_hidelist") { return monitor(mut c, l, eqs(c, o, "data_showlist")) }
+        if eqs(c, o, "data_deletealloflist") { return stmt(mut c, .DelAll, l, 0, 0) }
+        if eqs(c, o, "data_addtolist") {
+            let x = exk(mut c, b, "ITEM")
+            return stmt(mut c, .Push, l, x, 0)
+        }
+        if eqs(c, o, "data_deleteoflist") {
+            let x = ex(mut c, b, "INDEX")
+            return stmt(mut c, .Del, l, x, 0)
+        }
+        if eqs(c, o, "data_insertatlist") || eqs(c, o, "data_replaceitemoflist") {
+            let i = ex(mut c, b, "INDEX")
+            let x = exk(mut c, b, "ITEM")
+            return stmt(mut c, if eqs(c, o, "data_insertatlist") { Sp.Insert } else { Sp.Replace }, l, i, x)
+        }
+    }
+    if q == 'c' {
+        if eqs(c, o, "control_if") || eqs(c, o, "control_if_else") {
+            let x = ex(mut c, b, "CONDITION")
+            let t = sub(mut c, b, "SUBSTACK")
+            let f = if eqs(c, o, "control_if_else") { sub(mut c, b, "SUBSTACK2") } else { 0 }
+            return stmt(mut c, .If, x, t, f)
+        }
+        if eqs(c, o, "control_repeat") {
+            let x = ex(mut c, b, "TIMES")
+            let t = sub(mut c, b, "SUBSTACK")
+            return stmt(mut c, .Repeat, x, t, 0)
+        }
+        if eqs(c, o, "control_forever") {
+            let t = sub(mut c, b, "SUBSTACK")
+            return stmt(mut c, .Forever, 0, t, 0)
+        }
+        if eqs(c, o, "control_repeat_until") || eqs(c, o, "control_while") {
+            let until = eqs(c, o, "control_repeat_until")
+            c.timer = false
+            let x = ex(mut c, b, "CONDITION")
+            let w: u64 = if until && c.timer { 1 } else { 0 }
+            let t = sub(mut c, b, "SUBSTACK")
+            return stmt(mut c, if until { Sp.Until } else { Sp.While }, x, t, w)
+        }
+        if eqs(c, o, "control_for_each") {
+            let v = fvar(mut c, b, "VARIABLE", false)
+            let x = ex(mut c, b, "VALUE")
+            let t = sub(mut c, b, "SUBSTACK")
+            return stmt(mut c, .For, v, x, t)
+        }
+        if eqs(c, o, "control_all_at_once") {
+            let x = node(mut c, .True, 32, 0, 0)
+            let t = sub(mut c, b, "SUBSTACK")
+            return stmt(mut c, .If, x, t, 0)
+        }
+        if eqs(c, o, "control_wait") { return s1(mut c, .Wait, b, "DURATION") }
+        if eqs(c, o, "control_wait_until") { return s1(mut c, .WaitUntil, b, "CONDITION") }
+        if eqs(c, o, "control_stop") {
+            let f = c.r(field(mut c, b, "STOP_OPTION"))
+            if eqs(c, f, "all") { return s0(mut c, .StopAll) }
+            if eqs(c, f, "this script") { return s0(mut c, .StopThis) }
+            if eqs(c, f, "other scripts in sprite") || eqs(c, f, "other scripts in stage") { return s0(mut c, .StopOthers) }
+            return 0
+        }
+        if eqs(c, o, "control_create_clone_of") { return s1(mut c, .Clone, b, "CLONE_OPTION") }
+        if eqs(c, o, "control_delete_this_clone") { return s0(mut c, .DeleteClone) }
+    }
+    if q == 'e' {
+        if eqs(c, o, "event_broadcast") { return s1(mut c, .Broadcast, b, "BROADCAST_INPUT") }
+        if eqs(c, o, "event_broadcastandwait") { return s1(mut c, .BroadcastWait, b, "BROADCAST_INPUT") }
+    }
+    if q == 'm' {
+        if eqs(c, o, "motion_gotoxy") {
+            let x = ex(mut c, b, "X")
+            let y = ex(mut c, b, "Y")
+            return stmt(mut c, .Goto, x, y, 0)
+        }
+        // b/cに1を入れて、もとの座標に足すことを示す。NONEは「今の値のまま」
+        if eqs(c, o, "motion_setx") {
+            let x = ex(mut c, b, "X")
+            return stmt(mut c, .Goto, x, NONE, 0)
+        }
+        if eqs(c, o, "motion_sety") {
+            let y = ex(mut c, b, "Y")
+            return stmt(mut c, .Goto, NONE, y, 0)
+        }
+        if eqs(c, o, "motion_changexby") {
+            let x = ex(mut c, b, "DX")
+            return stmt(mut c, .Goto, x, NONE, 1)
+        }
+        if eqs(c, o, "motion_changeyby") {
+            let y = ex(mut c, b, "DY")
+            return stmt(mut c, .Goto, NONE, y, 1)
+        }
+        if eqs(c, o, "motion_movesteps") { return s1(mut c, .Move, b, "STEPS") }
+        if eqs(c, o, "motion_pointindirection") { return s1(mut c, .Dir, b, "DIRECTION") }
+        if eqs(c, o, "motion_turnright") || eqs(c, o, "motion_turnleft") {
+            let d = node(mut c, .Dir, 1, 0, 0)
+            let x = ex(mut c, b, "DEGREES")
+            let y = node(mut c, if eqs(c, o, "motion_turnright") { Op.Add } else { Op.Sub }, 0, d, x)
+            return stmt(mut c, .Dir, y, 0, 0)
+        }
+        if eqs(c, o, "motion_ifonedgebounce") { return s0(mut c, .Bounce) }
+        if eqs(c, o, "motion_setrotationstyle") {
+            let f = c.r(field(mut c, b, "STYLE"))
+            return stmt(mut c, .RotStyle, if eqs(c, f, "left-right") { 1 } else { if eqs(c, f, "don't rotate") { 2 } else { 0 } }, 0, 0)
+        }
+        if eqs(c, o, "motion_goto") { return s1(mut c, .GotoMenu, b, "TO") }
+        if eqs(c, o, "motion_pointtowards") { return s1(mut c, .Towards, b, "TOWARDS") }
+        if eqs(c, o, "motion_glidesecstoxy") {
+            let s = ex(mut c, b, "SECS")
+            let x = ex(mut c, b, "X")
+            let y = ex(mut c, b, "Y")
+            return stmt(mut c, .Glide, s, x, y)
+        }
+    }
+    if q == 'l' {
+        if eqs(c, o, "looks_switchcostumeto") {
+            let x = exk(mut c, b, "COSTUME")
+            return stmt(mut c, .Costume, x, 0, 0)
+        }
+        if eqs(c, o, "looks_nextcostume") { return s0(mut c, .NextCostume) }
+        if eqs(c, o, "looks_switchbackdropto") {
+            let x = exk(mut c, b, "BACKDROP")
+            return stmt(mut c, .Backdrop, x, 0, 0)
+        }
+        if eqs(c, o, "looks_switchbackdroptoandwait") {
+            let x = exk(mut c, b, "BACKDROP")
+            return stmt(mut c, .BackdropWait, x, 0, 0)
+        }
+        if eqs(c, o, "looks_nextbackdrop") {
+            let r = lit(mut c, "next backdrop")
+            let x = strn(mut c, r)
+            return stmt(mut c, .Backdrop, x, 0, 0)
+        }
+        if eqs(c, o, "looks_seteffectto") || eqs(c, o, "looks_changeeffectby") {
+            let e = effect(mut c, b)
+            let set = eqs(c, o, "looks_seteffectto")
+            let x = ex(mut c, b, if set { "VALUE" } else { "CHANGE" })
+            if e == NONE { return 0 }
+            return stmt(mut c, if set { Sp.Effect } else { Sp.EffectAdd }, e, x, 0)
+        }
+        if eqs(c, o, "looks_cleargraphiceffects") { return s0(mut c, .EffectsClear) }
+        if eqs(c, o, "looks_setsizeto") { return s1(mut c, .Size, b, "SIZE") }
+        if eqs(c, o, "looks_changesizeby") { return s1(mut c, .SizeAdd, b, "CHANGE") }
+        if eqs(c, o, "looks_show") { return s0(mut c, .Show) }
+        if eqs(c, o, "looks_hide") { return s0(mut c, .Hide) }
+        if eqs(c, o, "looks_gotofrontback") {
+            let z = num(mut c, 0.0)
+            return stmt(mut c, .Layer, if eqs(c, c.r(field(mut c, b, "FRONT_BACK")), "front") { 0 } else { 1 }, z, 0)
+        }
+        if eqs(c, o, "looks_goforwardbackwardlayers") {
+            let x = ex(mut c, b, "NUM")
+            if !eqs(c, c.r(field(mut c, b, "FORWARD_BACKWARD")), "forward") {
+                let z = num(mut c, -0.0)
+                x = node(mut c, .Sub, 0, z, x)
+            }
+            return stmt(mut c, .Layer, 2, x, 0)
+        }
+        if eqs(c, o, "looks_say") || eqs(c, o, "looks_think") {
+            let x = ex(mut c, b, "MESSAGE")
+            return stmt(mut c, .Say, x, if eqs(c, o, "looks_say") { 0 } else { 1 }, 0)
+        }
+        if eqs(c, o, "looks_sayforsecs") || eqs(c, o, "looks_thinkforsecs") {
+            let x = ex(mut c, b, "MESSAGE")
+            let s = ex(mut c, b, "SECS")
+            return stmt(mut c, .SayFor, x, if eqs(c, o, "looks_sayforsecs") { 0 } else { 1 }, s)
+        }
+        if eqs(c, o, "looks_hideallsprites") || eqs(c, o, "looks_changestretchby") || eqs(c, o, "looks_setstretchto") { return 0 }
+    }
+    if q == 's' {
+        if eqs(c, o, "sensing_resettimer") { return s0(mut c, .TimerReset) }
+        if eqs(c, o, "sensing_askandwait") { return s1(mut c, .Ask, b, "QUESTION") }
+        if eqs(c, o, "sensing_setdragmode") { return stmt(mut c, .Drag, if eqs(c, c.r(field(mut c, b, "DRAG_MODE")), "draggable") { 1 } else { 0 }, 0, 0) }
+        if eqs(c, o, "sound_play") || eqs(c, o, "sound_playuntildone") {
+            let x = exk(mut c, b, "SOUND_MENU")
+            return stmt(mut c, if eqs(c, o, "sound_play") { Sp.Sound } else { Sp.SoundWait }, x, 0, 0)
+        }
+        if eqs(c, o, "sound_stopallsounds") { return s0(mut c, .SoundStop) }
+        if eqs(c, o, "sound_seteffectto") || eqs(c, o, "sound_changeeffectby") {
+            let f = lower(mut c, c.r(field(mut c, b, "EFFECT")))
+            let x = ex(mut c, b, "VALUE")
+            return stmt(mut c, .SoundEffect, if eqs(c, f, "pitch") { 0 } else { 1 }, x, if eqs(c, o, "sound_seteffectto") { 0 } else { 1 })
+        }
+        if eqs(c, o, "sound_cleareffects") { return s0(mut c, .SoundEffectsClear) }
+        if eqs(c, o, "sound_setvolumeto") || eqs(c, o, "sound_changevolumeby") {
+            let x = ex(mut c, b, "VOLUME")
+            return stmt(mut c, .Vol, x, if eqs(c, o, "sound_setvolumeto") { 0 } else { 1 }, 0)
+        }
+    }
+    if q == 'p' {
+        if eqs(c, o, "procedures_call") {
+            let k = call(mut c, b)
+            if k == NONE { return 0 }
+            return stmt(mut c, .Call, k, 0, 0)
+        }
+        if eqs(c, o, "procedures_return") {
+            let x = exk(mut c, b, "VALUE")
+            if c.p != NONE { c.ps[c.p].ret = true }
+            return stmt(mut c, .Return, x, 0, 0)
+        }
+        if eqs(c, o, "pen_clear") { return s0(mut c, .PenClear) }
+        if eqs(c, o, "pen_penDown") { return s0(mut c, .PenDown) }
+        if eqs(c, o, "pen_penUp") { return s0(mut c, .PenUp) }
+        if eqs(c, o, "pen_stamp") { return s0(mut c, .PenStamp) }
+        if eqs(c, o, "pen_setPenSizeTo") { return s1(mut c, .PenSize, b, "SIZE") }
+        if eqs(c, o, "pen_changePenSizeBy") { return s1(mut c, .PenSizeAdd, b, "SIZE") }
+        if eqs(c, o, "pen_setPenColorToColor") {
+            let x = colorin(mut c, b, "COLOR")
+            return stmt(mut c, .PenColor, x, 0, 0)
+        }
+        if eqs(c, o, "pen_setPenColorParamTo") || eqs(c, o, "pen_changePenColorParamBy") {
+            let k = ex(mut c, b, "COLOR_PARAM")
+            let x = ex(mut c, b, "VALUE")
+            let names: Vec<str> = ["color", "saturation", "brightness", "transparency"]
+            let which: u64 = NONE
+            if c.ns[k].op == Op.Str {
+                let r = c.strs[c.ns[k].a].r
+                for i in 0..names.len() { if eqs(c, r, names[i]) { which = i } }
+            } else {
+                unsupported(mut c, b)
+            }
+            if which == NONE { return 0 }
+            return stmt(mut c, if eqs(c, o, "pen_setPenColorParamTo") { Sp.PenParam } else { Sp.PenParamAdd }, which, x, 0)
+        }
+    }
+    unsupported(mut c, b)
+    0
+}
+
+fn monitor(mut c: C, v: u64, on: bool) -> u64 {
+    let r = text(mut c, c.vs[v].id)
+    let x = strn(mut c, r)
+    stmt(mut c, .Monitor, x, if on { 1 } else { 0 }, 0)
+}
+
+/// 全体を読み、IRを作る
+pub fn front(mut c: C) {
+    let _ = value(mut c, 0, 0, 0)
+    // 0番は「無し」
+    c.ss.push(S { op: .StopThis, a: 0, b: 0, c: 0, d: 0, y: false, nx: 0 })
+    c.args.push(0)
+    let targets = c.get(0, "targets")
+    let n = c.count(targets)
+    let base: u64 = 0
+    for t in 0..n {
+        let j = c.at(targets, t)
+        let cs = c.get(j, "costumes")
+        let k = c.count(cs)
+        let def = if t == 0 { 0 } else { 0 }
+        c.ts.push(Target { j: j, stage: t == 0, vars: 0, size: 0, at: 0, clonable: false, cbase: base, ccount: k, def: def })
+        base += k
+        costume_names(mut c, cs)
+        let i = 0u64
+        let sounds = c.get(j, "sounds")
+        let x = sounds + 1
+        while sounds != 0 && x < c.js[sounds].nx {
+            let r = scalar(mut c, c.get(x, "name"))
+            c.insert(T_NAME, r, i)
+            x = c.js[x].nx
+        }
+        variables(mut c, t, c.get(j, "variables"), false)
+        variables(mut c, t, c.get(j, "lists"), true)
+        blocks(mut c, t, c.get(j, "blocks"))
+    }
+    let casts = c.get(c.at(targets, 0), "broadcasts")
+    if casts != 0 {
+        let i = casts + 1
+        while i < c.js[casts].nx {
+            c.insert(T_CAST, c.r(i), i + 1)
+            i = c.js[i + 1].nx
+        }
+    }
+    for t in 0..n {
+        c.t = t
+        hats(mut c, t, c.get(c.ts[t].j, "blocks"))
+    }
+    // 手続きの本体。処理中に増える
+    let i: u64 = 0
+    while i < c.ps.len() {
+        let p = c.ps[i]
+        c.t = p.t
+        c.p = i
+        c.warp = p.warp
+        let nx = c.get(p.def, "next")
+        let body = if nx == 0 || c.js[nx].k != 4 { 0 } else { stack(mut c, block(c, c.r(nx))) }
+        c.ps[i].body = body
+        i += 1
+    }
+}
+
+/// 数字だけの名前が、その番号と違うコスチュームに付いていれば覚える
+fn costume_names(mut c: C, cs: u64) {
+    if cs == 0 { return }
+    let i: u64 = 0
+    let x = cs + 1
+    while x < c.js[cs].nx {
+        let r = scalar(mut c, c.get(x, "name"))
+        c.insert(T_NAME, r, i)
+        let v = number(c, r)
+        i += 1
+        if v.ok && v.canon && v.v != i.to_f64() {
+            c.insert(T_CONF, r, i)
+            c.conflict = true
+        }
+        x = c.js[x].nx
+    }
+}
+
+pub fn conflicts(c: C, r: R) -> bool { c.conflict && c.lookup(T_CONF, r) != NONE }
+
+fn variables(mut c: C, t: u64, o: u64, list: bool) {
+    if o == 0 { return }
+    let i = o + 1
+    while i < c.js[o].nx {
+        let name = scalar(mut c, c.at(i + 1, 0))
+        let _ = add_var(mut c, t, c.r(i), name, list, c.at(i + 1, 1))
+        i = c.js[i + 1].nx
+    }
+}
+
+fn blocks(mut c: C, t: u64, o: u64) {
+    if o == 0 { return }
+    let i = o + 1
+    while i < c.js[o].nx {
+        if c.js[i + 1].k == 6 { c.insert(tg(t, 0), c.r(i), i + 1) }
+        i = c.js[i + 1].nx
+    }
+    c.t = t
+    i = o + 1
+    while i < c.js[o].nx {
+        let b = i + 1
+        i = c.js[b].nx
+        if c.js[b].k != 6 { continue }
+        if op_is(c, b, "procedures_definition") {
+            let pb = block(c, c.r(c.at(c.get(c.get(b, "inputs"), "custom_block"), 1)))
+            let mu = c.get(pb, "mutation")
+            if pb != 0 && mu != 0 {
+                let code = c.r(c.get(mu, "proccode"))
+                if c.lookup(tg(t, 3), code) == NONE {
+                    c.insert(tg(t, 3), code, b)
+                    c.insert(tg(t, 2), code, mu)
+                }
+            }
+        }
+    }
+}
+
+fn hats(mut c: C, t: u64, o: u64) {
+    if o == 0 { return }
+    let i = o + 1
+    while i < c.js[o].nx {
+        let b = i + 1
+        i = c.js[b].nx
+        if c.js[b].k != 6 { continue }
+        let q = c.r(c.get(b, "opcode"))
+        if q.e < q.s + 11 || (c.src[q.s] != 'e' && c.src[q.s] != 'c') { continue }
+        if !eqs(c, c.r(c.get(b, "topLevel")), "true") { continue }
+        let none = R { s: 0, e: 0 }
+        let hat: u64 = NONE
+        let arg = none
+        if eqs(c, q, "event_whenflagclicked") { hat = 0 }
+        if eqs(c, q, "event_whenkeypressed") {
+            hat = 1
+            arg = c.r(field(mut c, b, "KEY_OPTION"))
+        }
+        if eqs(c, q, "event_whenbroadcastreceived") {
+            hat = 2
+            let f = c.get(c.get(b, "fields"), "BROADCAST_OPTION")
+            let k = c.lookup(T_CAST, c.r(c.at(f, 1)))
+            arg = c.r(if k == NONE { c.at(f, 0) } else { k })
+        }
+        if eqs(c, q, "control_start_as_clone") { hat = 3 }
+        if eqs(c, q, "event_whenthisspriteclicked") || eqs(c, q, "event_whenstageclicked") { hat = 4 }
+        if eqs(c, q, "event_whenbackdropswitchesto") {
+            hat = 5
+            arg = c.r(field(mut c, b, "BACKDROP"))
+        }
+        if eqs(c, q, "event_whengreaterthan") { hat = 6 }
+        if hat == NONE { continue }
+        c.p = NONE
+        c.warp = false
+        let first: u64 = 0
+        if hat == 6 {
+            let menu = lower(mut c, c.r(field(mut c, b, "WHENGREATERTHANMENU")))
+            let l = node(mut c, if eqs(c, menu, "timer") { Op.Timer } else { Op.Loud }, 1, 0, 0)
+            let r = ex(mut c, b, "VALUE")
+            // 数値への変換を強制する
+            let z = num(mut c, 0.0)
+            let rn = node(mut c, .Add, 0, r, z)
+            let x = node(mut c, .Gt, 32, l, rn)
+            let id = lit(mut c, "edge")
+            let v = add_var(mut c, t, R { s: id.s, e: id.e }, id, false, 0)
+            c.vs[v].nogen = true
+            first = stmt(mut c, .Edge, x, v, 0)
+        }
+        let nx = c.get(b, "next")
+        let body = if nx == 0 || c.js[nx].k != 4 { 0 } else { stack(mut c, block(c, c.r(nx))) }
+        if first != 0 {
+            c.ss[first].nx = body
+            body = first
+        }
+        c.scripts.push(Script { t: t, hat: hat, arg: arg, body: body, y: false, frame: 0 })
+    }
+}

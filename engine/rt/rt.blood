@@ -1,0 +1,2964 @@
+namespace bwrt
+
+extern service Heap {
+    fn alloc(n: u32, align: u32) -> u32 = "blood_alloc";
+}
+
+// Memory map. The first megabyte is unused by Blood's static data in this module.
+pub const CTRL: u64 = 1024
+pub const IO: u64 = 2048
+pub const CMD: u64 = 2560
+pub const SCRATCH_TEXT: u64 = 4096
+pub const SCRATCH_DIGITS: u64 = 4352
+
+pub const TAG_BOOL: u64 = 0xfff9_0000_0000_0000
+pub const TAG_STR: u64 = 0xfffa_0000_0000_0000
+pub const LOW32: u64 = 0xffff_ffff
+// String header word +4: low byte = number cache (0 unknown, 1 number, 2 NaN,
+// 3 number whose own text this is, 4 number spelled differently).
+pub const STR_EXT: u32 = 0x100
+pub const STR_FORWARD: u32 = 0xffff_ffff
+pub const ALLNUM: u32 = 1
+pub const STATIC: u32 = 2
+
+// Control words.
+pub const C_INIT: u64 = 0
+pub const C_FIXED_BUMP: u64 = 8
+pub const C_STR_SPACE: u64 = 12
+pub const C_STR_BUMP: u64 = 16
+pub const C_EMPTY: u64 = 24
+pub const C_TRUE: u64 = 28
+pub const C_FALSE: u64 = 32
+pub const C_RNG: u64 = 40
+pub const C_METRICS: u64 = 48
+pub const C_METRICS_COUNT: u64 = 52
+pub const C_COSTUMES: u64 = 56
+pub const C_ROOTS: u64 = 60
+pub const C_LISTROOTS: u64 = 64
+pub const C_CHUNKS: u64 = 72
+pub const C_FREE_CHUNKS: u64 = 76
+pub const C_STR_END: u64 = 80
+pub const C_PAGES: u64 = 84
+pub const C_ONES: u64 = 88
+pub const C_COLORS: u64 = 92
+pub const C_SPELLED: u64 = 120
+pub const C_ALLOCATED: u64 = 96
+pub const C_THRESHOLD: u64 = 104
+pub const C_FIXED_LIMIT: u64 = 112
+pub const CLASSES: u64 = 1280
+pub const CHUNK_SIZE: u64 = 4194304
+pub const GC_MIN: u64 = 8388608
+
+@inline(always)
+priv fn rd8(addr: u64) -> u8 needs { std.Unsafe, Heap } {
+    std.ffi.Ptr.from_raw<u8>(addr).read()
+}
+
+@inline(always)
+priv fn wr8(addr: u64, x: u8) needs { std.Unsafe, Heap } {
+    std.ffi.MutPtr.from_raw<u8>(addr).write(x)
+}
+
+@inline(always)
+priv fn rd16(addr: u64) -> u16 needs { std.Unsafe, Heap } {
+    std.ffi.Ptr.from_raw<u16>(addr).read()
+}
+
+@inline(always)
+priv fn wr16(addr: u64, x: u16) needs { std.Unsafe, Heap } {
+    std.ffi.MutPtr.from_raw<u16>(addr).write(x)
+}
+
+@inline(always)
+priv fn rd32(addr: u64) -> u32 needs { std.Unsafe, Heap } {
+    std.ffi.Ptr.from_raw<u32>(addr).read()
+}
+
+@inline(always)
+priv fn wr32(addr: u64, x: u32) needs { std.Unsafe, Heap } {
+    std.ffi.MutPtr.from_raw<u32>(addr).write(x)
+}
+
+@inline(always)
+priv fn rd64(addr: u64) -> u64 needs { std.Unsafe, Heap } {
+    std.ffi.Ptr.from_raw<u64>(addr).read()
+}
+
+@inline(always)
+priv fn wr64(addr: u64, x: u64) needs { std.Unsafe, Heap } {
+    std.ffi.MutPtr.from_raw<u64>(addr).write(x)
+}
+
+@inline(always)
+priv fn rdf32(addr: u64) -> f32 needs { std.Unsafe, Heap } {
+    std.ffi.Ptr.from_raw<f32>(addr).read()
+}
+
+@inline(always)
+priv fn wrf32(addr: u64, x: f32) needs { std.Unsafe, Heap } {
+    std.ffi.MutPtr.from_raw<f32>(addr).write(x)
+}
+
+@inline(always)
+priv fn rdf64(addr: u64) -> f64 needs { std.Unsafe, Heap } {
+    std.ffi.Ptr.from_raw<f64>(addr).read()
+}
+
+@inline(always)
+priv fn wrf64(addr: u64, x: f64) needs { std.Unsafe, Heap } {
+    std.ffi.MutPtr.from_raw<f64>(addr).write(x)
+}
+
+@inline(always)
+priv fn ctrl(off: u64) -> u64 { CTRL + off }
+
+@inline(always)
+priv fn align16(x: u64) -> u64 {
+    (x + 15u64) & 0xffff_ffff_ffff_fff0u64
+}
+
+priv fn zero_bytes(addr: u64, bytes: u64) needs { std.Unsafe, Heap } {
+    let n: u64 = bytes / 8u64
+    let i: u64 = 0
+    while i < n {
+        wr64(addr + i * 8u64, 0u64)
+        i += 1u64
+    }
+    let j: u64 = n * 8u64
+    while j < bytes {
+        wr8(addr + j, 0u8)
+        j += 1u64
+    }
+}
+
+// Non-overlapping copy.
+priv fn copy_bytes(dst: u64, src: u64, bytes: u64) needs { std.Unsafe, Heap } {
+    let n: u64 = bytes / 8u64
+    let i: u64 = 0
+    while i < n {
+        wr64(dst + i * 8u64, rd64(src + i * 8u64))
+        i += 1u64
+    }
+    let j: u64 = n * 8u64
+    while j < bytes {
+        wr8(dst + j, rd8(src + j))
+        j += 1u64
+    }
+}
+
+// Raw memory straight from the module's allocator; never given back.
+priv fn grab(bytes: u64, align: u32) -> u64 needs { std.Unsafe, Heap } {
+    if bytes > 0xf000_0000u64 { return 0u64 }
+    Heap.alloc(bytes.to_u32(), align).to_u64()
+}
+
+// Non-moving allocator used for list storage, frames, the static image and command
+// buffers. Four size classes per power of two, one free list per class, so both
+// operations are O(1). Blocks have a 16 byte header: class, state, next-free.
+// The payload is NOT cleared.
+priv fn block_alloc(bytes: u64) -> u32 needs { std.Unsafe, Heap } {
+    let need: u64 = bytes + 16u64
+    let class: u64 = 0u64
+    let size: u64 = 32u64
+    if need > 32u64 {
+        let k: u64 = 5u64
+        while (need - 1u64) >> (k + 1u64) != 0u64 { k += 1u64 }
+        let base: u64 = 1u64 << k
+        let step: u64 = base / 4u64
+        let q: u64 = (need - 1u64 - base) / step
+        size = align16(base + (q + 1u64) * step)
+        class = (k - 5u64) * 4u64 + q + 1u64
+    }
+    let head: u64 = CLASSES + class * 4u64
+    let h: u64 = rd32(head).to_u64()
+    if h != 0u64 {
+        wr32(head, rd32(h + 8u64))
+    } else if size > 262144u64 {
+        h = grab(size, 16u32)
+        if h == 0u64 { return 0u32 }
+    } else {
+        h = rd32(ctrl(C_FIXED_BUMP)).to_u64()
+        if h + size > rd32(ctrl(C_FIXED_LIMIT)).to_u64() {
+            h = grab(1048576u64, 16u32)
+            if h == 0u64 { return 0u32 }
+            wr32(ctrl(C_FIXED_LIMIT), (h + 1048576u64).to_u32())
+        }
+        wr32(ctrl(C_FIXED_BUMP), (h + size).to_u32())
+    }
+    wr32(h, class.to_u32())
+    wr32(h + 4u64, 0x5ac3_0001u32)
+    wr32(h + 8u64, 0u32)
+    wr32(h + 12u64, 0u32)
+    (h + 16u64).to_u32()
+}
+
+priv fn fixed_alloc_inner(bytes: u32) -> u32 needs { std.Unsafe, Heap } {
+    if bytes == 0u32 { return 0u32 }
+    let p: u32 = block_alloc(bytes.to_u64())
+    if p != 0u32 { zero_bytes(p.to_u64(), bytes.to_u64()) }
+    p
+}
+
+priv fn fixed_free_inner(ptr: u32) needs { std.Unsafe, Heap } {
+    if ptr < 16u32 || (ptr & 15u32) != 0u32 { return }
+    let h: u64 = ptr.to_u64() - 16u64
+    if rd32(h + 4u64) != 0x5ac3_0001u32 { return }
+    let head: u64 = CLASSES + rd32(h).to_u64() * 4u64
+    wr32(h + 4u64, 0u32)
+    wr32(h + 8u64, rd32(head))
+    wr32(head, h.to_u32())
+}
+
+@inline(always)
+priv fn is_num(v: u64) -> bool { v < TAG_BOOL }
+
+@inline(always)
+priv fn is_bool(v: u64) -> bool { v >= TAG_BOOL && v < TAG_STR }
+
+@inline(always)
+priv fn is_str(v: u64) -> bool { v >= TAG_STR }
+
+@inline(always)
+priv fn bool_value(x: bool) -> u64 { TAG_BOOL | (if x { 1u64 } else { 0u64 }) }
+
+@inline(always)
+priv fn str_ptr(v: u64) -> u64 { v & LOW32 }
+
+@inline(always)
+priv fn box_str_ptr(p: u32) -> u64 { TAG_STR | p.to_u64() }
+
+@inline(always)
+priv fn str_len(p: u64) -> u32 needs { std.Unsafe, Heap } { rd32(p) }
+
+// The text is inline at +16, or, for strings built by appending (STR_EXT), inside
+// a shared growing buffer whose address is at +16.
+@inline(always)
+priv fn str_data(p: u64) -> u64 needs { std.Unsafe, Heap } {
+    if (rd32(p + 4u64) & STR_EXT) != 0u32 { rd32(p + 16u64).to_u64() } else { p + 16u64 }
+}
+
+@inline(always)
+priv fn empty_value() -> u64 needs { std.Unsafe, Heap } {
+    box_str_ptr(rd32(ctrl(C_EMPTY)))
+}
+
+priv fn fixed_string_constant(text: str) -> u32 needs { std.Unsafe, Heap } {
+    let n: u64 = text.len()
+    let total: u64 = align16(16u64 + n * 2u64)
+    let p: u32 = fixed_alloc_inner(total.to_u32())
+    if p == 0u32 { return 0u32 }
+    let a: u64 = p.to_u64()
+    wr32(a, n.to_u32())
+    wr32(a + 4u64, 2u32)
+    wrf64(a + 8u64, std.f64.NAN)
+    for i in 0..n {
+        wr16(str_data(a) + i * 2u64, text.byte(i).to_u16())
+    }
+    p
+}
+
+// Strings live in chunks filled front to back; a collection between frames copies
+// the live ones to fresh chunks. A byte per 64 KiB page says which of the two
+// spaces (1 or 2) a page belongs to, 0 for anything that is not a moving string.
+// Inside a frame the space simply grows, so nothing can run out mid-frame.
+priv fn take_chunk(need: u64) -> u64 needs { std.Unsafe, Heap } {
+    let prev: u64 = 0u64
+    let c: u64 = rd32(ctrl(C_FREE_CHUNKS)).to_u64()
+    while c != 0u64 {
+        let size: u64 = rd32(c + 4u64).to_u64()
+        if size >= need && (size == CHUNK_SIZE || size / 2u64 <= need) { break }
+        prev = c
+        c = rd32(c).to_u64()
+    }
+    if c != 0u64 {
+        if prev == 0u64 { wr32(ctrl(C_FREE_CHUNKS), rd32(c)) } else { wr32(prev, rd32(c)) }
+    } else {
+        let size: u64 = if need > CHUNK_SIZE { (need + 65535u64) & 0xffff_ffff_ffff_0000u64 } else { CHUNK_SIZE }
+        c = grab(size, 65536u32)
+        if c == 0u64 { return 0u64 }
+        wr32(c + 4u64, size.to_u32())
+    }
+    let mark: u8 = rd32(ctrl(C_STR_SPACE)).to_u8() + 1u8
+    let page: u64 = rd32(ctrl(C_PAGES)).to_u64() + (c >> 16u64)
+    let pages: u64 = rd32(c + 4u64).to_u64() >> 16u64
+    for i in 0..pages { wr8(page + i, mark) }
+    wr32(c, rd32(ctrl(C_CHUNKS)))
+    wr32(ctrl(C_CHUNKS), c.to_u32())
+    c
+}
+
+priv fn moving_slow(total: u64) -> u64 needs { std.Unsafe, Heap } {
+    if total > CHUNK_SIZE / 4u64 {
+        let own: u64 = take_chunk(total + 16u64)
+        return if own == 0u64 { 0u64 } else { own + 16u64 }
+    }
+    let c: u64 = take_chunk(CHUNK_SIZE)
+    if c == 0u64 { return 0u64 }
+    wr32(ctrl(C_STR_BUMP), (c + 16u64 + total).to_u32())
+    wr32(ctrl(C_STR_END), (c + rd32(c + 4u64).to_u64()).to_u32())
+    c + 16u64
+}
+
+// `total` must be a multiple of 16.
+@inline(always)
+priv fn moving_alloc(total: u64) -> u64 needs { std.Unsafe, Heap } {
+    wr64(ctrl(C_ALLOCATED), rd64(ctrl(C_ALLOCATED)) + total)
+    let p: u64 = rd32(ctrl(C_STR_BUMP)).to_u64()
+    if p + total <= rd32(ctrl(C_STR_END)).to_u64() {
+        wr32(ctrl(C_STR_BUMP), (p + total).to_u32())
+        return p
+    }
+    moving_slow(total)
+}
+
+// Allocate an immutable UTF-16 string object; the caller fills all of its text.
+priv fn alloc_string(len: u32) -> u32 needs { std.Unsafe, Heap } {
+    if len > 0x3fff_ffffu32 { return rd32(ctrl(C_EMPTY)) }
+    let total: u64 = align16(16u64 + len.to_u64() * 2u64)
+    let p: u64 = moving_alloc(total)
+    if p == 0u64 { return rd32(ctrl(C_EMPTY)) }
+    wr64(p + total - 8u64, 0u64)
+    wr32(p, len)
+    wr32(p + 4u64, 0u32)
+    wrf64(p + 8u64, 0.0)
+    p.to_u32()
+}
+
+// A string of `len` units whose text is inside buffer `buf`.
+priv fn alloc_view(len: u32, data: u64, buf: u64) -> u32 needs { std.Unsafe, Heap } {
+    let p: u64 = moving_alloc(32u64)
+    if p == 0u64 { return rd32(ctrl(C_EMPTY)) }
+    wr32(p, len)
+    wr32(p + 4u64, STR_EXT)
+    wrf64(p + 8u64, 0.0)
+    wr32(p + 16u64, data.to_u32())
+    wr32(p + 20u64, buf.to_u32())
+    p.to_u32()
+}
+
+priv fn copy_units(dst: u64, src: u64, units: u64) needs { std.Unsafe, Heap } {
+    let n: u64 = units / 4u64
+    let i: u64 = 0
+    while i < n {
+        wr64(dst + i * 8u64, rd64(src + i * 8u64))
+        i += 1u64
+    }
+    let j: u64 = n * 4u64
+    while j < units {
+        wr16(dst + j * 2u64, rd16(src + j * 2u64))
+        j += 1u64
+    }
+}
+
+priv fn string_from_scratch(units: u32) -> u64 needs { std.Unsafe, Heap } {
+    if units == 0u32 { return empty_value() }
+    let p: u32 = alloc_string(units)
+    if p == 0u32 { return empty_value() }
+    copy_units(str_data(p.to_u64()), SCRATCH_TEXT, units.to_u64())
+    box_str_ptr(p)
+}
+
+priv fn make_ascii_string(text: str) -> u64 needs { std.Unsafe, Heap } {
+    let n: u64 = text.len()
+    if n == 0u64 { return empty_value() }
+    if n > 0x3fff_ffffu64 { return empty_value() }
+    let p: u32 = alloc_string(n.to_u32())
+    let a: u64 = p.to_u64()
+    for i in 0..n {
+        wr16(str_data(a) + i * 2u64, text.byte(i).to_u16())
+    }
+    box_str_ptr(p)
+}
+
+// JavaScript Number-to-string conversion. Blood's shortest formatter supplies the
+// correctly rounded shortest digits; this routine re-lays them out using the
+// ECMAScript decimal/scientific exponent rules and spellings.
+priv fn write_decimal_digits(x: u64) needs { std.Unsafe, Heap } {
+    wr16(SCRATCH_TEXT + x * 2u64, 48u16)
+}
+
+priv fn js_number_units(x: f64) -> u32 needs { std.Unsafe, Heap } {
+    if x != x {
+        wr16(SCRATCH_TEXT, 78u16)
+        wr16(SCRATCH_TEXT + 2u64, 97u16)
+        wr16(SCRATCH_TEXT + 4u64, 78u16)
+        return 3u32
+    }
+    if x == std.f64.INFINITY || x == std.f64.NEG_INFINITY {
+        let neg: bool = x < 0.0
+        let word: str = "Infinity"
+        let pos: u64 = 0u64
+        if neg {
+            wr16(SCRATCH_TEXT, 45u16)
+            pos = 1u64
+        }
+        for i in 0..word.len() {
+            wr16(SCRATCH_TEXT + (pos + i) * 2u64, word.byte(i).to_u16())
+        }
+        return (pos + word.len()).to_u32()
+    }
+    if x == 0.0 {
+        wr16(SCRATCH_TEXT, 48u16)
+        return 1u32
+    }
+
+    // Whole numbers and short decimals. Text of at most 15 digits that reads back as x
+    // is the shortest one once its trailing zeros are dropped.
+    let ax: f64 = x.abs()
+    if ax < 1000000000000000.0 && ax >= 0.000001 {
+        let m: f64 = ax
+        let places: u64 = 0u64
+        if ax != ax.floor() {
+            m = (ax * 1000.0 + 0.5).floor()
+            places = 3u64
+            if m >= 1000000000000000.0 || m / 1000.0 != ax {
+                m = (ax * 1000000.0 + 0.5).floor()
+                places = 6u64
+                if m >= 1000000000000000.0 || m / 1000000.0 != ax { places = 99u64 }
+            }
+        }
+        if places != 99u64 {
+            let u: u64 = m.to_u64()
+            while places > 0u64 && u % 10u64 == 0u64 {
+                u = u / 10u64
+                places -= 1u64
+            }
+            let digits: u64 = 1u64
+            let q: u64 = u / 10u64
+            while q != 0u64 {
+                digits += 1u64
+                q = q / 10u64
+            }
+            if digits <= places { digits = places + 1u64 }
+            let total: u64 = digits + (if places > 0u64 { 1u64 } else { 0u64 }) + (if x < 0.0 { 1u64 } else { 0u64 })
+            let at: u64 = total
+            let done: u64 = 0u64
+            while done < digits {
+                if done == places && places > 0u64 {
+                    at -= 1u64
+                    wr16(SCRATCH_TEXT + at * 2u64, 46u16)
+                }
+                at -= 1u64
+                wr16(SCRATCH_TEXT + at * 2u64, (48u64 + u % 10u64).to_u16())
+                u = u / 10u64
+                done += 1u64
+            }
+            if x < 0.0 { wr16(SCRATCH_TEXT, 45u16) }
+            return total.to_u32()
+        }
+    }
+
+    let raw: str = ""
+    raw.push_f64_shortest_compact(x)
+    let nraw: u64 = raw.len()
+    let i: u64 = 0u64
+    let neg: bool = false
+    if i < nraw && raw.byte(i) == 45u8 {
+        neg = true
+        i += 1u64
+    }
+    let kraw: u64 = 0u64
+    let intdigits: i64 = 0
+    let before_dot: bool = true
+    let expval: i64 = 0
+    while i < nraw {
+        let c: u8 = raw.byte(i)
+        if c >= 48u8 && c <= 57u8 {
+            wr8(SCRATCH_DIGITS + kraw, c)
+            kraw += 1u64
+            if before_dot { intdigits += 1 }
+        } else if c == 46u8 {
+            before_dot = false
+        } else if c == 101u8 || c == 69u8 {
+            i += 1u64
+            let esign: i64 = 1
+            if i < nraw && raw.byte(i) == 45u8 {
+                esign = -1
+                i += 1u64
+            } else if i < nraw && raw.byte(i) == 43u8 {
+                i += 1u64
+            }
+            while i < nraw {
+                let d: u8 = raw.byte(i)
+                if d >= 48u8 && d <= 57u8 { expval = expval * 10 + (d - 48u8).to_i64() }
+                i += 1u64
+            }
+            expval *= esign
+        }
+        i += 1u64
+    }
+    let z: u64 = 0u64
+    while z < kraw && rd8(SCRATCH_DIGITS + z) == 48u8 { z += 1u64 }
+    if z == kraw {
+        wr16(SCRATCH_TEXT, 48u16)
+        return 1u32
+    }
+    let k: i64 = (kraw - z).to_i64()
+    let n: i64 = intdigits + expval - z.to_i64()
+    let out: u64 = 0u64
+    if neg {
+        wr16(SCRATCH_TEXT, 45u16)
+        out = 1u64
+    }
+
+    if n <= 0 && n > -6 {
+        wr16(SCRATCH_TEXT + out * 2u64, 48u16)
+        out += 1u64
+        wr16(SCRATCH_TEXT + out * 2u64, 46u16)
+        out += 1u64
+        let zeros: i64 = -n
+        let q: i64 = 0
+        while q < zeros {
+            wr16(SCRATCH_TEXT + out * 2u64, 48u16)
+            out += 1u64
+            q += 1
+        }
+        let j: u64 = z
+        while j < kraw {
+            wr16(SCRATCH_TEXT + out * 2u64, rd8(SCRATCH_DIGITS + j).to_u16())
+            out += 1u64
+            j += 1u64
+        }
+    } else if n > 0 && n <= 21 {
+        if k <= n {
+            let j: u64 = z
+            while j < kraw {
+                wr16(SCRATCH_TEXT + out * 2u64, rd8(SCRATCH_DIGITS + j).to_u16())
+                out += 1u64
+                j += 1u64
+            }
+            let q: i64 = k
+            while q < n {
+                wr16(SCRATCH_TEXT + out * 2u64, 48u16)
+                out += 1u64
+                q += 1
+            }
+        } else {
+            let j: i64 = 0
+            while j < n {
+                wr16(SCRATCH_TEXT + out * 2u64, rd8(SCRATCH_DIGITS + z + j.to_u64()).to_u16())
+                out += 1u64
+                j += 1
+            }
+            wr16(SCRATCH_TEXT + out * 2u64, 46u16)
+            out += 1u64
+            while j < k {
+                wr16(SCRATCH_TEXT + out * 2u64, rd8(SCRATCH_DIGITS + z + j.to_u64()).to_u16())
+                out += 1u64
+                j += 1
+            }
+        }
+    } else {
+        wr16(SCRATCH_TEXT + out * 2u64, rd8(SCRATCH_DIGITS + z).to_u16())
+        out += 1u64
+        if k > 1 {
+            wr16(SCRATCH_TEXT + out * 2u64, 46u16)
+            out += 1u64
+            let j: u64 = z + 1u64
+            while j < kraw {
+                wr16(SCRATCH_TEXT + out * 2u64, rd8(SCRATCH_DIGITS + j).to_u16())
+                out += 1u64
+                j += 1u64
+            }
+        }
+        wr16(SCRATCH_TEXT + out * 2u64, 101u16)
+        out += 1u64
+        let e: i64 = n - 1
+        if e >= 0 {
+            wr16(SCRATCH_TEXT + out * 2u64, 43u16)
+            out += 1u64
+        } else {
+            wr16(SCRATCH_TEXT + out * 2u64, 45u16)
+            out += 1u64
+        }
+        let ae: i64 = if e < 0 { -e } else { e }
+        let digits: u64 = 0u64
+        let tmp: i64 = ae
+        while tmp > 0 {
+            tmp /= 10
+            digits += 1u64
+        }
+        if digits == 0u64 { digits = 1u64 }
+        let div: i64 = 1
+        for _ in 1..digits {
+            div *= 10
+        }
+        while div > 0 {
+            let d: i64 = ae / div
+            wr16(SCRATCH_TEXT + out * 2u64, (48 + d).to_u16())
+            out += 1u64
+            ae -= d * div
+            div /= 10
+        }
+    }
+    out.to_u32()
+}
+
+// JS whitespace and line terminator code units.
+priv fn is_js_space(c: u16) -> bool {
+    c == 9u16 || c == 10u16 || c == 11u16 || c == 12u16 || c == 13u16 || c == 32u16 ||
+    c == 0xa0u16 || c == 0x1680u16 || (c >= 0x2000u16 && c <= 0x200au16) ||
+    c == 0x2028u16 || c == 0x2029u16 || c == 0x202fu16 || c == 0x205fu16 ||
+    c == 0x3000u16 || c == 0xfeffu16
+}
+
+priv fn hex_digit(c: u16) -> u32 {
+    if c >= 48u16 && c <= 57u16 { return (c - 48u16).to_u32() }
+    if c >= 65u16 && c <= 70u16 { return (c - 55u16).to_u32() }
+    if c >= 97u16 && c <= 102u16 { return (c - 87u16).to_u32() }
+    255u32
+}
+
+// Exact JavaScript Number(string) surface syntax. The heavy decimal conversion is
+// Blood's correctly-rounded parser; hex/binary/octal are handled here because JS
+// accepts them only without a sign.
+priv fn parse_js_string_num(p: u64) -> f64 needs { std.Unsafe, Heap } {
+    let len: u64 = rd32(p).to_u64()
+    let data: u64 = str_data(p)
+    let lo: u64 = 0u64
+    let hi: u64 = len
+    while lo < hi && is_js_space(rd16(data + lo * 2u64)) { lo += 1u64 }
+    while hi > lo && is_js_space(rd16(data + (hi - 1u64) * 2u64)) { hi -= 1u64 }
+    if lo == hi { return 0.0 }
+
+    let first: u16 = rd16(data + lo * 2u64)
+    let start: u64 = lo
+    let sign: f64 = 1.0
+    if first == 43u16 || first == 45u16 {
+        if first == 45u16 { sign = -1.0 }
+        start += 1u64
+    }
+
+    if start >= hi { return std.f64.NAN }
+    let lead: u16 = rd16(data + start * 2u64)
+    if lead > 73u16 || lead < 46u16 || (lead > 57u16 && lead < 73u16) { return std.f64.NAN }
+
+    // Infinity is the only signed non-decimal literal.
+    let infinity: str = "Infinity"
+    if hi - start == infinity.len() {
+        let same: bool = true
+        for i in 0..infinity.len() {
+            if rd16(data + (start + i) * 2u64) != infinity.byte(i).to_u16() { same = false }
+        }
+        if same { return sign * std.f64.INFINITY }
+    }
+
+    // Unsigned hexadecimal, binary and octal integer literals.
+    if hi - lo > 2u64 && rd16(data + lo * 2u64) == 48u16 {
+        let kind: u16 = rd16(data + (lo + 1u64) * 2u64)
+        let radix: u32 = 0u32
+        if kind == 120u16 || kind == 88u16 { radix = 16u32 }
+        if kind == 98u16 || kind == 66u16 { radix = 2u32 }
+        if kind == 111u16 || kind == 79u16 { radix = 8u32 }
+        if radix != 0u32 {
+            if lo + 2u64 == hi { return std.f64.NAN }
+            let value: f64 = 0.0
+            let any: bool = false
+            let bad: bool = false
+            let j: u64 = lo + 2u64
+            while j < hi {
+                let c: u16 = rd16(data + j * 2u64)
+                let d: u32 = if radix == 16u32 { hex_digit(c) } else if c >= 48u16 && c < 48u16 + radix.to_u16() { (c - 48u16).to_u32() } else { 255u32 }
+                if d >= radix { bad = true } else {
+                    any = true
+                    value = value * radix.to_f64() + d.to_f64()
+                }
+                j += 1u64
+            }
+            if bad || !any { return std.f64.NAN }
+            return value
+        }
+    }
+
+    // Plain decimals of up to 15 digits: one correctly rounded division gives the value.
+    {
+        let m: u64 = 0u64
+        let digits: u64 = 0u64
+        let scale: f64 = 1.0
+        let dot: bool = false
+        let k: u64 = start
+        while k < hi {
+            let c: u16 = rd16(data + k * 2u64)
+            if c >= 48u16 && c <= 57u16 {
+                m = m * 10u64 + (c - 48u16).to_u64()
+                digits += 1u64
+                if digits > 15u64 { break }
+                if dot { scale = scale * 10.0 }
+            } else if c == 46u16 && !dot {
+                dot = true
+            } else if c == 101u16 || c == 69u16 {
+                break
+            } else {
+                return std.f64.NAN
+            }
+            k += 1u64
+        }
+        if k == hi {
+            if digits == 0u64 { return std.f64.NAN }
+            return sign * (m.to_f64() / scale)
+        }
+    }
+
+    // Decimal grammar. Convert ASCII units to bytes and let the exact parser do
+    // rounding, exponent limits, subnormals and signed zero.
+    let out = std.bytes.Bytes.new()
+    let bad: bool = false
+    let digits_before: u64 = 0u64
+    let digits_after: u64 = 0u64
+    let expdigits: u64 = 0u64
+    let j: u64 = lo
+    let state: u32 = 0u32
+    while j < hi {
+        let cu: u16 = rd16(data + j * 2u64)
+        if cu > 127u16 { bad = true } else {
+            let c: u8 = cu.to_u8()
+            out.push_byte(c)
+            if c >= 48u8 && c <= 57u8 {
+                if state == 0u32 { digits_before += 1u64 }
+                else if state == 1u32 { digits_after += 1u64 }
+                else { expdigits += 1u64 }
+            } else if c == 46u8 && state == 0u32 {
+                state = 1u32
+            } else if (c == 101u8 || c == 69u8) && state <= 1u32 {
+                state = 2u32
+            } else if (c == 43u8 || c == 45u8) && (j == lo || (state == 2u32 && expdigits == 0u64 && rd16(data + (j - 1u64) * 2u64) == 101u16 || state == 2u32 && expdigits == 0u64 && rd16(data + (j - 1u64) * 2u64) == 69u16)) {
+                // Sign at the front or directly after e/E.
+            } else {
+                bad = true
+            }
+        }
+        j += 1u64
+    }
+    if bad || digits_before + digits_after == 0u64 || (state == 2u32 && expdigits == 0u64) { return std.f64.NAN }
+    try { std.num.parse_f64_bytes(out.view_of())? } catch { std.Malformed { .. } => std.f64.NAN }
+}
+
+priv fn string_num(p: u64) -> f64 needs { std.Unsafe, Heap } {
+    let flags: u32 = rd32(p + 4u64)
+    let state: u32 = flags & 255u32
+    if state == 2u32 { return std.f64.NAN }
+    if state != 0u32 { return rdf64(p + 8u64) }
+    let n: f64 = parse_js_string_num(p)
+    if n == n {
+        wr32(p + 4u64, (flags & STR_EXT) | 1u32)
+        wrf64(p + 8u64, n)
+    } else {
+        wr32(p + 4u64, (flags & STR_EXT) | 2u32)
+        wrf64(p + 8u64, std.f64.NAN)
+    }
+    n
+}
+
+priv fn value_num_nan(v: u64) -> f64 needs { std.Unsafe, Heap } {
+    if is_num(v) { return std.f64.from_bits(v) }
+    if is_bool(v) { return (v & 1u64).to_f64() }
+    string_num(str_ptr(v))
+}
+
+priv fn value_num(v: u64) -> f64 needs { std.Unsafe, Heap } {
+    let x: f64 = value_num_nan(v)
+    if x == x { x } else { 0.0 }
+}
+
+@export("rt_num")
+pub fn rt_num(v: u64) -> f64 {
+    provide { std.Unsafe, Heap } {
+        if is_num(v) {
+            let x: f64 = std.f64.from_bits(v)
+            if x == x { x } else { 0.0 }
+        } else { value_num(v) }
+    }
+}
+
+@export("rt_num_nan")
+pub fn rt_num_nan(v: u64) -> f64 {
+    provide { std.Unsafe, Heap } {
+        if is_num(v) { std.f64.from_bits(v) } else { value_num_nan(v) }
+    }
+}
+
+priv fn ascii_eq_false(p: u64) -> bool needs { std.Unsafe, Heap } {
+    if rd32(p) != 5u32 { return false }
+    let d: u64 = str_data(p)
+    let c0: u16 = rd16(d)
+    let c1: u16 = rd16(d + 2u64)
+    let c2: u16 = rd16(d + 4u64)
+    let c3: u16 = rd16(d + 6u64)
+    let c4: u16 = rd16(d + 8u64)
+    (c0 == 70u16 || c0 == 102u16) && (c1 == 65u16 || c1 == 97u16) &&
+    (c2 == 76u16 || c2 == 108u16) && (c3 == 83u16 || c3 == 115u16) &&
+    (c4 == 69u16 || c4 == 101u16)
+}
+
+@export("rt_bool")
+pub fn rt_bool(v: u64) -> u32 {
+    provide { std.Unsafe, Heap } {
+        if is_num(v) {
+            let x: f64 = std.f64.from_bits(v)
+            return (if x != 0.0 && x == x { 1u32 } else { 0u32 })
+        }
+        if is_bool(v) { return (v & 1u64).to_u32() }
+        let p: u64 = str_ptr(v)
+        if rd32(p) == 0u32 { return 0u32 }
+        if rd32(p) == 1u32 && rd16(str_data(p)) == 48u16 { return 0u32 }
+        if ascii_eq_false(p) { return 0u32 }
+        1u32
+    }
+}
+
+@export("rt_str")
+pub fn rt_str(units: u32) -> u64 {
+    provide { std.Unsafe, Heap } {
+        if units == 0u32 { empty_value() } else { box_str_ptr(alloc_string(units)) }
+    }
+}
+
+priv fn string_value_inner(v: u64) -> u64 needs { std.Unsafe, Heap } {
+    if is_str(v) { return v }
+    if is_bool(v) {
+        return box_str_ptr(rd32(ctrl(if (v & 1u64) == 1u64 { C_TRUE } else { C_FALSE })))
+    }
+    // Recently spelled numbers; emptied by every collection.
+    let slot: u64 = rd32(ctrl(C_SPELLED)).to_u64() + ((v ^ (v >> 21u64) ^ (v >> 43u64)) & 2047u64) * 16u64
+    if rd64(slot) == v && rd64(slot + 8u64) != 0u64 { return rd64(slot + 8u64) }
+    let n: u32 = js_number_units(std.f64.from_bits(v))
+    let text: u64 = string_from_scratch(n)
+    wr64(slot, v)
+    wr64(slot + 8u64, text)
+    text
+}
+
+// A string that is exactly how a finite number prints becomes that number.
+@export("rt_canon")
+pub fn rt_canon(v: u64) -> u64 {
+    provide { std.Unsafe, Heap } {
+        if !is_str(v) { return v }
+        let p: u64 = str_ptr(v)
+        let n: f64 = string_num(p)
+        let flags: u32 = rd32(p + 4u64)
+        let state: u32 = flags & 255u32
+        if state == 2u32 || state == 4u32 { return v }
+        if state != 3u32 {
+            let same: bool = n - n == 0.0 && n.to_bits() != 0x8000_0000_0000_0000u64 && rd32(p) < 30u32
+            if same {
+                let len: u32 = js_number_units(n)
+                same = len == rd32(p) && utf16_equal_exact(str_data(p), len.to_u64(), SCRATCH_TEXT, len.to_u64())
+            }
+            wr32(p + 4u64, (flags & STR_EXT) | (if same { 3u32 } else { 4u32 }))
+            if !same { return v }
+        }
+        n.to_bits()
+    }
+}
+
+// (a joined with b) = c, without building the joined text when it is the same as c.
+@export("rt_eq_join")
+pub fn rt_eq_join(a: u64, b: u64, c: u64) -> u32 {
+    provide { std.Unsafe, Heap } {
+        let av: u64 = if is_str(a) { a } else { string_value_inner(a) }
+        let bv: u64 = if is_str(b) { b } else { string_value_inner(b) }
+        if is_str(c) {
+            let ap: u64 = str_ptr(av)
+            let bp: u64 = str_ptr(bv)
+            let cp: u64 = str_ptr(c)
+            let alen: u64 = rd32(ap).to_u64()
+            let blen: u64 = rd32(bp).to_u64()
+            let cd: u64 = str_data(cp)
+            if alen + blen == rd32(cp).to_u64() && utf16_equal_exact(str_data(bp), blen, cd + alen * 2u64, blen) && utf16_equal_exact(str_data(ap), alen, cd, alen) { return 1u32 }
+        }
+        eq_inner(join_inner(av, bv), c)
+    }
+}
+
+// Is letter `index` of v the character `unit` (a lower-case letter or a symbol)?
+@export("rt_letter_is")
+pub fn rt_letter_is(index: f64, v: u64, unit: u32) -> u32 {
+    provide { std.Unsafe, Heap } {
+        let l: u64 = letter_inner(index, v)
+        let p: u64 = str_ptr(l)
+        if rd32(p) == 1u32 && lower_unit(rd16(str_data(p))).to_u32() == unit { 1u32 } else { 0u32 }
+    }
+}
+
+@export("rt_string")
+pub fn rt_string(v: u64) -> u64 {
+    provide { std.Unsafe, Heap } {
+        string_value_inner(v)
+    }
+}
+
+// Simple lowercase mapping. ASCII is inline; non-ASCII uses Blood's Unicode simple
+// lowercase table. This covers Latin, Greek, Cyrillic, full-width forms and almost
+// all one-to-one mappings used in practice.
+@inline(always)
+priv fn lower_unit(c: u16) -> u16 {
+    if c >= 65u16 && c <= 90u16 { return c + 32u16 }
+    if c < 128u16 { return c }
+    // JavaScript lowers this one to two characters, so it never equals a plain i.
+    if c == 0x130u16 { return c }
+    if c >= 0xd800u16 && c <= 0xdfffu16 { return c }
+    std.text.lower_char(std.text.Char(c.to_u32())).to_u16()
+}
+
+priv fn utf16_equal_exact(ap: u64, alen: u64, bp: u64, blen: u64) -> bool needs { std.Unsafe, Heap } {
+    if alen != blen { return false }
+    for i in 0..alen {
+        if rd16(ap + i * 2u64) != rd16(bp + i * 2u64) { return false }
+    }
+    true
+}
+
+priv fn lower_compare_units(ap: u64, alen: u64, bp: u64, blen: u64) -> i32 needs { std.Unsafe, Heap } {
+    let n: u64 = if alen < blen { alen } else { blen }
+    let i: u64 = 0u64
+    while i < n {
+        let ca: u16 = lower_unit(rd16(ap + i * 2u64))
+        let cb: u16 = lower_unit(rd16(bp + i * 2u64))
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+        i += 1u64
+    }
+    if alen < blen { -1 } else if alen > blen { 1 } else { 0 }
+}
+
+priv fn string_equal_fold(ap: u64, alen: u64, bp: u64, blen: u64) -> bool needs { std.Unsafe, Heap } {
+    lower_compare_units(ap, alen, bp, blen) == 0
+}
+
+priv fn is_not_actually_zero_str(p: u64) -> bool needs { std.Unsafe, Heap } {
+    let len: u64 = rd32(p).to_u64()
+    let d: u64 = str_data(p)
+    for i in 0..len {
+        let c: u16 = rd16(d + i * 2u64)
+        if (c >= 48u16 && c <= 57u16) || c == 9u16 { return false }
+    }
+    true
+}
+
+// Numeric interpretation used by comparisons. Returns numeric flag in the low bit
+// encoded as 1/0; the number itself is written at SCRATCH_NUM.
+pub const SCRATCH_NUM: u64 = 4480
+priv fn compare_number(v: u64) -> u32 needs { std.Unsafe, Heap } {
+    let n: f64 = 0.0
+    if is_num(v) {
+        n = std.f64.from_bits(v)
+    } else if is_bool(v) {
+        n = (v & 1u64).to_f64()
+    } else {
+        let p: u64 = str_ptr(v)
+        n = string_num(p)
+        if n == 0.0 && is_not_actually_zero_str(p) { n = std.f64.NAN }
+    }
+    wrf64(SCRATCH_NUM, n)
+    if n == n { 1u32 } else { 0u32 }
+}
+
+priv fn append_value_text_units(v: u64, base: u64) -> u32 needs { std.Unsafe, Heap } {
+    if is_str(v) {
+        let p: u64 = str_ptr(v)
+        let len: u32 = rd32(p)
+        copy_units(base, str_data(p), len.to_u64())
+        return len
+    }
+    if is_bool(v) {
+        let word: str = if (v & 1u64) == 1u64 { "true" } else { "false" }
+        for i in 0..word.len() { wr16(base + i * 2u64, word.byte(i).to_u16()) }
+        return word.len().to_u32()
+    }
+    let n: u32 = js_number_units(std.f64.from_bits(v))
+    copy_units(base, SCRATCH_TEXT, n.to_u64())
+    n
+}
+
+// A finite number against text that is not a number, without spelling the number out:
+// its text starts with '-' or a digit. Returns 2 when the texts must be compared.
+priv fn number_against_text(x: f64, b: u64) -> i32 needs { std.Unsafe, Heap } {
+    if x - x != 0.0 || !is_str(b) { return 2 }
+    let p: u64 = str_ptr(b)
+    if rd32(p) == 0u32 { return 1 }
+    let c: u16 = rd16(str_data(p))
+    if c > 57u16 { return -1 }
+    if c < 45u16 { return 1 }
+    2
+}
+
+// Compare text in scratch buffers. Numbers and booleans are short; strings are
+// compared in place to avoid allocating for comparisons.
+priv fn compare_text_values(a: u64, b: u64) -> i32 needs { std.Unsafe, Heap } {
+    let ap: u64 = 0u64
+    let alen: u64 = 0u64
+    if is_str(a) {
+        let p: u64 = str_ptr(a)
+        ap = str_data(p)
+        alen = rd32(p).to_u64()
+    } else {
+        ap = 4608u64
+        alen = append_value_text_units(a, ap).to_u64()
+    }
+    let bp: u64 = 0u64
+    let blen: u64 = 0u64
+    if is_str(b) {
+        let p: u64 = str_ptr(b)
+        bp = str_data(p)
+        blen = rd32(p).to_u64()
+    } else {
+        bp = 4864u64
+        blen = append_value_text_units(b, bp).to_u64()
+    }
+    lower_compare_units(ap, alen, bp, blen)
+}
+
+priv fn order_text(a: u64, b: u64, an: u32, bn: u32) -> i32 needs { std.Unsafe, Heap } {
+    if an == 1u32 && is_num(a) {
+        let q: i32 = number_against_text(std.f64.from_bits(a), b)
+        if q != 2 { return q }
+    } else if bn == 1u32 && is_num(b) {
+        let q: i32 = number_against_text(std.f64.from_bits(b), a)
+        if q != 2 { return -q }
+    }
+    compare_text_values(a, b)
+}
+
+// Value of a plain unsigned decimal to about 13 digits, NaN for any other text.
+priv fn rough_num(p: u64) -> f64 needs { std.Unsafe, Heap } {
+    let len: u64 = rd32(p).to_u64()
+    let d: u64 = str_data(p)
+    if len > 40u64 || len == 0u64 { return std.f64.NAN }
+    let m: f64 = 0.0
+    let scale: f64 = 1.0
+    let dot: bool = false
+    for i in 0..len {
+        let c: u16 = rd16(d + i * 2u64)
+        if c >= 48u16 && c <= 57u16 {
+            m = m * 10.0 + (c - 48u16).to_f64()
+            if dot { scale = scale * 10.0 }
+        } else if c == 46u16 && !dot && len > 1u64 {
+            dot = true
+        } else {
+            return std.f64.NAN
+        }
+    }
+    m / scale
+}
+
+priv fn eq_inner(a: u64, b: u64) -> u32 needs { std.Unsafe, Heap } {
+    if a == b && !is_num(a) { return 1u32 }
+    if is_num(a) && is_num(b) {
+        let x: f64 = std.f64.from_bits(a)
+        let y: f64 = std.f64.from_bits(b)
+        if x == x && y == y { return (if x == y { 1u32 } else { 0u32 }) }
+    }
+    if is_str(a) && is_str(b) {
+        let p: u64 = str_ptr(a)
+        let q: u64 = str_ptr(b)
+        let len: u32 = rd32(p)
+        let c: u16 = rd16(str_data(p))
+        let d: u16 = rd16(str_data(q))
+        if len == rd32(q) {
+            // Identical text is equal whichever way it is read.
+            if c == d && utf16_equal_exact(str_data(p), len.to_u64(), str_data(q), len.to_u64()) { return 1u32 }
+            if len == 1u32 && c != 9u16 && d != 9u16 { return (if lower_unit(c) == lower_unit(d) { 1u32 } else { 0u32 }) }
+        }
+    }
+    if is_str(a) && is_str(b) {
+        // Two plain decimals that are clearly different need no exact reading.
+        let x: f64 = rough_num(str_ptr(a))
+        let y: f64 = rough_num(str_ptr(b))
+        if (x - y).abs() > (x.abs() + y.abs()) * 0.000000000001 { return 0u32 }
+    }
+    let an: u32 = compare_number(a)
+    let na: f64 = rdf64(SCRATCH_NUM)
+    if an == 0u32 {
+        if is_num(b) && std.f64.from_bits(b) - std.f64.from_bits(b) == 0.0 { return 0u32 }
+        return (if compare_text_values(a, b) == 0 { 1u32 } else { 0u32 })
+    }
+    let bn: u32 = compare_number(b)
+    let nb: f64 = rdf64(SCRATCH_NUM)
+    // The text of a finite number always reads as a number, so it is never equal to b.
+    if bn == 0u32 { return (if !(na - na == 0.0 && is_num(a)) && compare_text_values(a, b) == 0 { 1u32 } else { 0u32 }) }
+    if na == nb { 1u32 } else { 0u32 }
+}
+
+@export("rt_eq")
+pub fn rt_eq(a: u64, b: u64) -> u32 {
+    provide { std.Unsafe, Heap } {
+        eq_inner(a, b)
+    }
+}
+
+@export("rt_lt")
+pub fn rt_lt(a: u64, b: u64) -> u32 {
+    provide { std.Unsafe, Heap } {
+        if is_num(a) && is_num(b) {
+            let x: f64 = std.f64.from_bits(a)
+            let y: f64 = std.f64.from_bits(b)
+            if x == x && y == y { return (if x < y { 1u32 } else { 0u32 }) }
+        }
+        let an: u32 = compare_number(a)
+        let na: f64 = rdf64(SCRATCH_NUM)
+        let bn: u32 = compare_number(b)
+        let nb: f64 = rdf64(SCRATCH_NUM)
+        if an == 0u32 || bn == 0u32 { return (if order_text(a, b, an, bn) < 0 { 1u32 } else { 0u32 }) }
+        if na < nb { 1u32 } else { 0u32 }
+    }
+}
+
+@export("rt_gt")
+pub fn rt_gt(a: u64, b: u64) -> u32 {
+    provide { std.Unsafe, Heap } {
+        if is_num(a) && is_num(b) {
+            let x: f64 = std.f64.from_bits(a)
+            let y: f64 = std.f64.from_bits(b)
+            if x == x && y == y { return (if x > y { 1u32 } else { 0u32 }) }
+        }
+        let an: u32 = compare_number(a)
+        let na: f64 = rdf64(SCRATCH_NUM)
+        let bn: u32 = compare_number(b)
+        let nb: f64 = rdf64(SCRATCH_NUM)
+        if an == 0u32 || bn == 0u32 { return (if order_text(a, b, an, bn) > 0 { 1u32 } else { 0u32 }) }
+        if na > nb { 1u32 } else { 0u32 }
+    }
+}
+
+priv fn join_inner(a: u64, b: u64) -> u64 needs { std.Unsafe, Heap } {
+    let av: u64 = if is_str(a) { a } else { string_value_inner(a) }
+    let bv: u64 = if is_str(b) { b } else { string_value_inner(b) }
+    let ap: u64 = str_ptr(av)
+    let bp: u64 = str_ptr(bv)
+    let alen: u32 = rd32(ap)
+    let blen: u32 = rd32(bp)
+    let total: u64 = alen.to_u64() + blen.to_u64()
+    if blen == 0u32 { return av }
+    if alen == 0u32 { return bv }
+    if total > 0x3fff_ffffu64 { return empty_value() }
+    // Appending to a long string: keep room behind it, and when it is still the
+    // last thing written in its buffer just add the new text there. Older
+    // strings share the buffer and keep their own length.
+    if (rd32(ap + 4u64) & STR_EXT) != 0u32 {
+        let buf: u64 = rd32(ap + 20u64).to_u64()
+        let used: u64 = rd32(buf + 4u64).to_u64()
+        let data: u64 = rd32(ap + 16u64).to_u64()
+        if data + alen.to_u64() * 2u64 == buf + 16u64 + used * 2u64 && used + blen.to_u64() <= rd32(buf).to_u64() {
+            copy_units(buf + 16u64 + used * 2u64, str_data(bp), blen.to_u64())
+            wr32(buf + 4u64, (used + blen.to_u64()).to_u32())
+            return box_str_ptr(alloc_view(total.to_u32(), data, buf))
+        }
+    }
+    if total >= 48u64 && blen < alen {
+        let cap: u64 = total * 2u64
+        let buf: u64 = moving_alloc(align16(16u64 + cap * 2u64))
+        if buf != 0u64 {
+            wr32(buf, cap.to_u32())
+            wr32(buf + 4u64, total.to_u32())
+            copy_units(buf + 16u64, str_data(ap), alen.to_u64())
+            copy_units(buf + 16u64 + alen.to_u64() * 2u64, str_data(bp), blen.to_u64())
+            return box_str_ptr(alloc_view(total.to_u32(), buf + 16u64, buf))
+        }
+    }
+    let out: u32 = alloc_string(total.to_u32())
+    copy_units(str_data(out.to_u64()), str_data(ap), alen.to_u64())
+    copy_units(str_data(out.to_u64()) + alen.to_u64() * 2u64, str_data(bp), blen.to_u64())
+    box_str_ptr(out)
+}
+
+@export("rt_join")
+pub fn rt_join(a: u64, b: u64) -> u64 {
+    provide { std.Unsafe, Heap } { join_inner(a, b) }
+}
+
+priv fn letter_inner(index: f64, v: u64) -> u64 needs { std.Unsafe, Heap } {
+    // First character of a number (the common "is it a colour or a costume" test).
+    if index == 1.0 && is_num(v) {
+        let x: f64 = std.f64.from_bits(v)
+        let ones: u32 = rd32(ctrl(C_ONES))
+        if x < 0.0 { return box_str_ptr(ones + 45u32 * 32u32) }
+        if x < 1000000000000000.0 && (x >= 1.0 || x == 0.0) {
+            let u: u64 = x.floor().to_u64()
+            while u >= 10u64 { u = u / 10u64 }
+            return box_str_ptr(ones + (48u32 + u.to_u32()) * 32u32)
+        }
+    }
+    let sv: u64 = if is_str(v) { v } else { string_value_inner(v) }
+    let p: u64 = str_ptr(sv)
+    let len: f64 = rd32(p).to_f64()
+    let raw: f64 = index - 1.0
+    if raw < 0.0 || raw >= len { return empty_value() }
+    let i: f64 = std.f64.trunc(raw)
+    if i != i { i = 0.0 }
+    if i >= len { return empty_value() }
+    let unit: u16 = rd16(str_data(p) + i.to_u64() * 2u64)
+    if unit < 256u16 { return box_str_ptr(rd32(ctrl(C_ONES)) + unit.to_u32() * 32u32) }
+    let one: u32 = alloc_string(1u32)
+    wr16(str_data(one.to_u64()), unit)
+    box_str_ptr(one)
+}
+
+@export("rt_letter")
+pub fn rt_letter(index: f64, v: u64) -> u64 {
+    provide { std.Unsafe, Heap } { letter_inner(index, v) }
+}
+
+@export("rt_length")
+pub fn rt_length(v: u64) -> f64 {
+    provide { std.Unsafe, Heap } {
+        if is_str(v) { rd32(str_ptr(v)).to_f64() } else { rd32(str_ptr(string_value_inner(v))).to_f64() }
+    }
+}
+
+priv fn contains_at(ap: u64, alen: u64, bp: u64, blen: u64, at: u64) -> bool needs { std.Unsafe, Heap } {
+    if at + blen > alen { return false }
+    for i in 0..blen {
+        if lower_unit(rd16(ap + (at + i) * 2u64)) != lower_unit(rd16(bp + i * 2u64)) { return false }
+    }
+    true
+}
+
+@export("rt_contains")
+pub fn rt_contains(a: u64, b: u64) -> u32 {
+    provide { std.Unsafe, Heap } {
+        let av: u64 = if is_str(a) { a } else { string_value_inner(a) }
+        let bv: u64 = if is_str(b) { b } else { string_value_inner(b) }
+        let ap: u64 = str_ptr(av)
+        let bp: u64 = str_ptr(bv)
+        let alen: u64 = rd32(ap).to_u64()
+        let blen: u64 = rd32(bp).to_u64()
+        if blen == 0u64 { return 1u32 }
+        if blen > alen { return 0u32 }
+        let i: u64 = 0u64
+        while i + blen <= alen {
+            if contains_at(str_data(ap), alen, str_data(bp), blen, i) { return 1u32 }
+            i += 1u64
+        }
+        0u32
+    }
+}
+
+// Math. sin/cos/tan intentionally use TurboWarp's rounding to ten decimal digits.
+@export("rt_mod")
+pub fn rt_mod(n: f64, modulus: f64) -> f64 {
+    // For a small whole modulus the quotient times the modulus is exact, so this is the
+    // correctly rounded answer; r < 0 means the division rounded up to a whole number.
+    if modulus > 0.0 && modulus <= 2097152.0 && n.abs() < 2147483648.0 && modulus == modulus.floor() {
+        let r: f64 = n - (n / modulus).floor() * modulus
+        if r > 0.0 { return r }
+        if r == 0.0 { return (if n.to_bits() >= 0x8000_0000_0000_0000u64 { -0.0 } else { 0.0 }) }
+    }
+    let result: f64 = n % modulus
+    if result / modulus < 0.0 { result + modulus } else { result }
+}
+
+priv fn round_js(x: f64) -> f64 {
+    if x != x || x == std.f64.INFINITY || x == std.f64.NEG_INFINITY || x == 0.0 { return x }
+    let w: f64 = x.floor()
+    let f: f64 = x - w
+    let r: f64 = if f >= 0.5 { w + 1.0 } else { w }
+    if r == 0.0 && x < 0.0 { return -0.0 }
+    r
+}
+
+@export("rt_round")
+pub fn rt_round(x: f64) -> f64 {
+    round_js(x)
+}
+
+@export("rt_sin")
+pub fn rt_sin(x: f64) -> f64 {
+    round_js(std.f64.sin((std.f64.PI * x) / 180.0) * 10000000000.0) / 10000000000.0
+}
+
+@export("rt_cos")
+pub fn rt_cos(x: f64) -> f64 {
+    round_js(std.f64.cos((std.f64.PI * x) / 180.0) * 10000000000.0) / 10000000000.0
+}
+
+@export("rt_tan")
+pub fn rt_tan(x: f64) -> f64 {
+    let angle: f64 = x % 360.0
+    if angle == -270.0 || angle == 90.0 { return std.f64.INFINITY }
+    if angle == -90.0 || angle == 270.0 { return std.f64.NEG_INFINITY }
+    round_js(std.f64.tan((std.f64.PI * angle) / 180.0) * 10000000000.0) / 10000000000.0
+}
+
+
+
+// Scratch words used by the exact software-fma helpers (single threaded wasm).
+pub const DD_ADD: u64 = 4608
+pub const DD_MUL: u64 = 4624
+pub const FMA_XY: u64 = 4640
+pub const FMA_R: u64 = 4656
+pub const FMA_EXP: u64 = 4672
+
+priv fn dd_add_at(a: f64, b: f64, out: u64) needs { std.Unsafe, Heap } {
+    let hi: f64 = a + b
+    let s: f64 = hi - a
+    wrf64(out, hi)
+    wrf64(out + 8u64, (a - (hi - s)) + (b - s))
+}
+
+priv fn dd_mul_at(a: f64, b: f64, out: u64) needs { std.Unsafe, Heap } {
+    let split: f64 = 134217729.0
+    let ca: f64 = a * split
+    let abig: f64 = ca - a
+    let ha: f64 = ca - abig
+    let la: f64 = a - ha
+    let cb: f64 = b * split
+    let bbig: f64 = cb - b
+    let hb: f64 = cb - bbig
+    let lb: f64 = b - hb
+    let hi: f64 = a * b
+    let err: f64 = ((ha * hb - hi) + ha * lb + la * hb) + la * lb
+    wrf64(out, hi)
+    wrf64(out + 8u64, err)
+}
+
+priv fn frexp_ieee(xin: f64, expout: u64) -> f64 needs { std.Unsafe, Heap } {
+    let x: f64 = xin
+    if x == 0.0 || x != x || x == std.f64.INFINITY || x == std.f64.NEG_INFINITY {
+        wrf64(expout, 0.0)
+        return x
+    }
+    let adjust: i64 = 0
+    if (x.to_bits() & 0x7ff0_0000_0000_0000u64) == 0u64 {
+        x *= 18014398509481984.0
+        adjust = -54
+    }
+    let bits: u64 = x.to_bits()
+    let e: i64 = (((bits >> 52u64) & 0x7ffu64).to_i64()) - 1022 + adjust
+    wrf64(expout, e.to_f64())
+    std.f64.from_bits((bits & 0x800f_ffff_ffff_ffffu64) | 0x3fe0_0000_0000_0000u64)
+}
+
+priv fn ilogb_ieee(xin: f64) -> i64 {
+    let x: f64 = xin
+    let adjust: i64 = 0
+    if (x.to_bits() & 0x7ff0_0000_0000_0000u64) == 0u64 {
+        x *= 18014398509481984.0
+        adjust = -54
+    }
+    (((x.to_bits() >> 52u64) & 0x7ffu64).to_i64()) - 1023 + adjust
+}
+
+priv fn copysign_ieee(x: f64, y: f64) -> f64 {
+    std.f64.from_bits((x.to_bits() & 0x7fff_ffff_ffff_ffffu64) | (y.to_bits() & 0x8000_0000_0000_0000u64))
+}
+
+@overflow(wrap)
+priv fn add_adjusted(a: f64, b: f64) -> f64 needs { std.Unsafe, Heap } {
+    dd_add_at(a, b, DD_ADD)
+    let hi: f64 = rdf64(DD_ADD)
+    let lo: f64 = rdf64(DD_ADD + 8u64)
+    if lo != 0.0 {
+        let uhi: u64 = hi.to_bits()
+        if (uhi & 1u64) == 0u64 {
+            let ulo: u64 = lo.to_bits()
+            let adjusted: u64 = uhi + (1u64 - ((uhi ^ ulo) >> 62u64))
+            return std.f64.from_bits(adjusted)
+        }
+    }
+    hi
+}
+
+// Correctly rounded finite-path fma, ported from the round-to-nearest half of
+// FreeBSD/musl s_fma.c. The operands used by the polynomial kernels are finite
+// and far from overflow, but the scaling logic is retained for robustness.
+priv fn fma_ieee(x: f64, y: f64, z: f64) -> f64 needs { std.Unsafe, Heap } {
+    if x != x || y != y || x == std.f64.INFINITY || x == std.f64.NEG_INFINITY || y == std.f64.INFINITY || y == std.f64.NEG_INFINITY {
+        return x * y + z
+    }
+    if z != z || z == std.f64.INFINITY || z == std.f64.NEG_INFINITY { return z }
+    if x == 0.0 || y == 0.0 { return x * y + z }
+    if z == 0.0 { return x * y }
+    let xs: f64 = frexp_ieee(x, FMA_EXP)
+    let ex: i64 = rdf64(FMA_EXP).to_i64()
+    let ys: f64 = frexp_ieee(y, FMA_EXP + 8u64)
+    let ey: i64 = rdf64(FMA_EXP + 8u64).to_i64()
+    let zs0: f64 = frexp_ieee(z, FMA_EXP + 16u64)
+    let ez: i64 = rdf64(FMA_EXP + 16u64).to_i64()
+    let spreadz: i64 = ex + ey - ez
+    let zs: f64 = zs0
+    if spreadz < -53 { return z }
+    if spreadz <= 106 {
+        zs = scalbn_ieee(zs, -spreadz)
+    } else {
+        zs = copysign_ieee(std.f64.from_bits(0x0010_0000_0000_0000u64), zs)
+    }
+    dd_mul_at(xs, ys, FMA_XY)
+    let xyhi: f64 = rdf64(FMA_XY)
+    let xylo: f64 = rdf64(FMA_XY + 8u64)
+    dd_add_at(xyhi, zs, FMA_R)
+    let rhi: f64 = rdf64(FMA_R)
+    let rlo: f64 = rdf64(FMA_R + 8u64)
+    let spread: i64 = ex + ey
+    if rhi == 0.0 { return xyhi + zs + scalbn_ieee(xylo, spread) }
+    let adj: f64 = add_adjusted(rlo, xylo)
+    scalbn_ieee(rhi + adj, spread)
+}
+
+@export("rt_debug_fma")
+pub fn rt_debug_fma(x: f64, y: f64, z: f64) -> f64 { provide { std.Unsafe, Heap } { fma_ieee(x, y, z) } }
+
+// TurboWarp runs on JavaScript's IEEE-754 transcendental functions. Blood's
+// portable stdlib is close but differs by one bit for some inputs, so the
+// double-precision kernels below use the same fdlibm evaluation structure and
+// coefficients that JS engines historically standardized on.
+@inline(always)
+priv fn hi_word(x: f64) -> u32 {
+    (x.to_bits() >> 32u64).to_u32()
+}
+
+@inline(always)
+priv fn low_word(x: f64) -> u32 {
+    (x.to_bits() & 0xffff_ffffu64).to_u32()
+}
+
+@inline(always)
+priv fn with_low_word(x: f64, lo: u32) -> f64 {
+    std.f64.from_bits((x.to_bits() & 0xffff_ffff_0000_0000u64) | lo.to_u64())
+}
+
+priv fn scalbn_ieee(x0: f64, n0: i64) -> f64 {
+    let y: f64 = x0
+    let n: i64 = n0
+    if n > 1023 {
+        y *= std.f64.from_bits(0x7fe0_0000_0000_0000u64)
+        n -= 1023
+        if n > 1023 {
+            y *= std.f64.from_bits(0x7fe0_0000_0000_0000u64)
+            n -= 1023
+            if n > 1023 { n = 1023 }
+        }
+    } else if n < -1022 {
+        y *= std.f64.from_bits(0x0010_0000_0000_0000u64)
+        n += 1022
+        if n < -1022 {
+            y *= std.f64.from_bits(0x0010_0000_0000_0000u64)
+            n += 1022
+            if n < -1022 { n = -1022 }
+        }
+    }
+    let scale: f64 = std.f64.from_bits((1023 + n).to_u64() << 52u64)
+    y * scale
+}
+
+// Double-double arithmetic used where JavaScript's libm is correctly rounded
+// but fdlibm's last-bit rounding is not. The pair at `out` is normalized.
+pub const HP_Z: u64 = 4800
+pub const HP_Z2: u64 = 4816
+pub const HP_TERM: u64 = 4832
+pub const HP_SUM: u64 = 4848
+pub const HP_TMP: u64 = 4864
+pub const HP_DIV: u64 = 4880
+pub const HP_DEN: u64 = 4896
+pub const HP_KLN: u64 = 4912
+pub const HP_PROD: u64 = 4928
+
+priv fn dd_copy(src: u64, dst: u64) needs { std.Unsafe, Heap } {
+    wrf64(dst, rdf64(src))
+    wrf64(dst + 8u64, rdf64(src + 8u64))
+}
+
+priv fn dd2_add(ah: f64, al: f64, bh: f64, bl: f64, out: u64) needs { std.Unsafe, Heap } {
+    dd_add_at(ah, bh, DD_ADD)
+    let sh: f64 = rdf64(DD_ADD)
+    let sl: f64 = rdf64(DD_ADD + 8u64)
+    let lo: f64 = al + bl + sl
+    dd_add_at(sh, lo, out)
+}
+
+priv fn dd2_mul(ah: f64, al: f64, bh: f64, bl: f64, out: u64) needs { std.Unsafe, Heap } {
+    dd_mul_at(ah, bh, DD_MUL)
+    let ph: f64 = rdf64(DD_MUL)
+    let pl: f64 = rdf64(DD_MUL + 8u64)
+    let cross: f64 = ah * bl + al * bh
+    dd_add_at(ph, pl + cross, out)
+}
+
+priv fn dd2_div(ah: f64, al: f64, bh: f64, bl: f64, out: u64) needs { std.Unsafe, Heap } {
+    let qh: f64 = ah / bh
+    let res: f64 = fma_ieee(qh, -bh, ah)
+    res += al - qh * bl
+    let ql: f64 = res / bh
+    dd_add_at(qh, ql, out)
+}
+
+// High-precision log of the reduced argument x = 2^-k * input, using the
+// atanh series log(x) = 2(z + z^3/3 + ...), z = (x - 1)/(x + 1).
+priv fn log_accurate_reduced(x: f64, k: i64) -> f64 needs { std.Unsafe, Heap } {
+    let f: f64 = x - 1.0
+    dd_add_at(x, 1.0, HP_DEN)
+    dd2_div(f, 0.0, rdf64(HP_DEN), rdf64(HP_DEN + 8u64), HP_Z)
+    dd2_mul(rdf64(HP_Z), rdf64(HP_Z + 8u64), rdf64(HP_Z), rdf64(HP_Z + 8u64), HP_Z2)
+    dd_copy(HP_Z, HP_TERM)
+    dd_copy(HP_Z, HP_SUM)
+    let n: i64 = 3
+    while n <= 45 {
+        dd2_mul(rdf64(HP_TERM), rdf64(HP_TERM + 8u64), rdf64(HP_Z2), rdf64(HP_Z2 + 8u64), HP_TMP)
+        dd_copy(HP_TMP, HP_TERM)
+        dd2_div(rdf64(HP_TERM), rdf64(HP_TERM + 8u64), n.to_f64(), 0.0, HP_DIV)
+        dd2_add(rdf64(HP_SUM), rdf64(HP_SUM + 8u64), rdf64(HP_DIV), rdf64(HP_DIV + 8u64), HP_TMP)
+        dd_copy(HP_TMP, HP_SUM)
+        n += 2
+    }
+    dd2_add(rdf64(HP_SUM), rdf64(HP_SUM + 8u64), rdf64(HP_SUM), rdf64(HP_SUM + 8u64), HP_TMP)
+    dd_copy(HP_TMP, HP_SUM)
+    let ln2hi: f64 = 0.6931471805599453
+    let ln2lo: f64 = 2.3190468138462996e-17
+    dd2_mul(ln2hi, ln2lo, k.to_f64(), 0.0, HP_KLN)
+    dd2_add(rdf64(HP_SUM), rdf64(HP_SUM + 8u64), rdf64(HP_KLN), rdf64(HP_KLN + 8u64), HP_TMP)
+    rdf64(HP_TMP)
+}
+
+priv fn asin_r(z: f64) -> f64 needs { std.Unsafe, Heap } {
+    let ps0: f64 = 1.66666666666666657415e-01
+    let ps1: f64 = -3.25565818622400915405e-01
+    let ps2: f64 = 2.01212532134862925881e-01
+    let ps3: f64 = -4.00555345006794114027e-02
+    let ps4: f64 = 7.91534994289814532176e-04
+    let ps5: f64 = 3.47933107596021167570e-05
+    let qs1: f64 = -2.40339491173441421878e+00
+    let qs2: f64 = 2.02094576023350569471e+00
+    let qs3: f64 = -6.88283971605453293030e-01
+    let qs4: f64 = 7.70381505559019352791e-02
+    let pt: f64 = ps5
+    pt = fma_ieee(z, pt, ps4)
+    pt = fma_ieee(z, pt, ps3)
+    pt = fma_ieee(z, pt, ps2)
+    pt = fma_ieee(z, pt, ps1)
+    pt = fma_ieee(z, pt, ps0)
+    let p: f64 = z * pt
+    let qt: f64 = qs4
+    qt = fma_ieee(z, qt, qs3)
+    qt = fma_ieee(z, qt, qs2)
+    qt = fma_ieee(z, qt, qs1)
+    let q: f64 = fma_ieee(z, qt, 1.0)
+    p / q
+}
+
+priv fn cast_is_int(v: u64) -> bool needs { std.Unsafe, Heap } {
+    if is_num(v) {
+        let x: f64 = std.f64.from_bits(v)
+        return x != x || x == x.floor()
+    }
+    if is_bool(v) { return true }
+    let p: u64 = str_ptr(v)
+    let len: u64 = rd32(p).to_u64()
+    let d: u64 = str_data(p)
+    for i in 0..len {
+        if rd16(d + i * 2u64) == 46u16 { return false }
+    }
+    true
+}
+
+@export("rt_random")
+pub fn rt_random(r: f64, a: u64, b: u64) -> f64 {
+    provide { std.Unsafe, Heap } {
+        let na: f64 = value_num(a)
+        let nb: f64 = value_num(b)
+        let low: f64 = if na <= nb { na } else { nb }
+        let high: f64 = if na <= nb { nb } else { na }
+        if low == high { return low }
+        if cast_is_int(a) && cast_is_int(b) {
+            low + (r * ((high + 1.0) - low)).floor()
+        } else {
+            r * (high - low) + low
+        }
+    }
+}
+
+// Lists. The header layout is contractual: data, len, cap, flags.
+@inline(always)
+priv fn list_data(l: u64) -> u64 needs { std.Unsafe, Heap } { rd32(l).to_u64() }
+
+@inline(always)
+priv fn list_len(l: u64) -> u32 needs { std.Unsafe, Heap } { rd32(l + 4u64) }
+
+@inline(always)
+priv fn list_cap(l: u64) -> u32 needs { std.Unsafe, Heap } { rd32(l + 8u64) }
+
+@inline(always)
+priv fn list_flags(l: u64) -> u32 needs { std.Unsafe, Heap } { rd32(l + 12u64) }
+
+@inline(always)
+priv fn list_value_num_ok(v: u64) -> bool {
+    if !is_num(v) { return false }
+    let x: f64 = std.f64.from_bits(v)
+    x == x
+}
+
+priv fn list_note_value(l: u64, v: u64) needs { std.Unsafe, Heap } {
+    if !list_value_num_ok(v) {
+        wr32(l + 12u64, list_flags(l) & 0xffff_fffeu32)
+    }
+}
+
+priv fn list_grow_inner(l: u64, mincap: u32) -> bool needs { std.Unsafe, Heap } {
+    let cap: u32 = list_cap(l)
+    if cap >= mincap { return true }
+    let newcap64: u64 = if cap.to_u64() * 2u64 > mincap.to_u64() { cap.to_u64() * 2u64 } else { mincap.to_u64() }
+    let nc: u64 = if newcap64 < 4u64 { 4u64 } else { newcap64 }
+    if nc > 0x1fff_ffffu64 { return false }
+    let bytes: u64 = nc * 8u64
+    if bytes > 0xffff_ffffu64 { return false }
+    let ndata: u32 = block_alloc(bytes)
+    if ndata == 0u32 { return false }
+    let len: u64 = list_len(l).to_u64()
+    let old: u64 = list_data(l)
+    if old != 0u64 && len != 0u64 { copy_bytes(ndata.to_u64(), old, len * 8u64) }
+    let flags: u32 = list_flags(l)
+    if old != 0u64 && (flags & STATIC) == 0u32 { fixed_free_inner(old.to_u32()) }
+    wr32(l, ndata)
+    wr32(l + 8u64, nc.to_u32())
+    wr32(l + 12u64, flags & 0xfffffffdu32)
+    true
+}
+
+@export("rt_list_grow")
+pub fn rt_list_grow(l: u32, mincap: u32) {
+    provide { std.Unsafe, Heap } {
+        if l != 0u32 { let _ = list_grow_inner(l.to_u64(), mincap) }
+    }
+}
+
+priv fn js_int32_number(x: f64) -> i64 {
+    if x != x || x == std.f64.INFINITY || x == std.f64.NEG_INFINITY { return 0 }
+    let neg: bool = x < 0.0 || (x == 0.0 && x.to_bits() == std.f64.SIGN)
+    let ax: f64 = if neg { -x } else { x }
+    let u: i64 = std.f64.trunc(ax % 4294967296.0).to_i64()
+    if neg { u = (4294967296 - u) % 4294967296 }
+    if u >= 2147483648 { u - 4294967296 } else { u }
+}
+
+priv fn exact_ascii_word(p: u64, word: str) -> bool needs { std.Unsafe, Heap } {
+    if rd32(p).to_u64() != word.len() { return false }
+    let d: u64 = str_data(p)
+    for i in 0..word.len() {
+        if rd16(d + i * 2u64) != word.byte(i).to_u16() { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn rng_next() -> f64 needs { std.Unsafe, Heap } {
+    let x: u64 = rd64(ctrl(C_RNG))
+    x ^= x >> 12u64
+    x ^= x << 25u64
+    x ^= x >> 27u64
+    wr64(ctrl(C_RNG), x)
+    let z: u64 = x * 2685821657736338717u64
+    (z >> 11u64).to_f64() / 9007199254740992.0
+}
+
+// TurboWarp compiled-list index semantics: exact string commands, then Number,
+// truthiness fallback to zero, and finally signed 32-bit truncation.
+priv fn list_index(idx: u64, length: u32) -> i64 needs { std.Unsafe, Heap } {
+    if is_str(idx) {
+        let p: u64 = str_ptr(idx)
+        if exact_ascii_word(p, "last") {
+            return if length > 0u32 { (length - 1u32).to_i64() } else { -1 }
+        }
+        if exact_ascii_word(p, "random") || exact_ascii_word(p, "any") {
+            if length == 0u32 { return -1 }
+            return std.f64.trunc(rng_next() * length.to_f64()).to_i64()
+        }
+    }
+    let n0: f64 = value_num_nan(idx)
+    let n: f64 = if n0 == 0.0 || n0 != n0 { 0.0 } else { n0 }
+    let ii: i64 = js_int32_number(n)
+    if ii < 1 || ii > length.to_i64() { -1 } else { ii - 1 }
+}
+
+priv fn list_get_inner(l: u64, idx: u64) -> u64 needs { std.Unsafe, Heap } {
+    let len: u32 = list_len(l)
+    let index: i64 = list_index(idx, len)
+    if index < 0 { return empty_value() }
+    rd64(list_data(l) + index.to_u64() * 8u64)
+}
+
+@export("rt_list_get")
+pub fn rt_list_get(l: u32, idx: u64) -> u64 {
+    provide { std.Unsafe, Heap } {
+        if l == 0u32 { return empty_value() }
+        let a: u64 = l.to_u64()
+        // Numeric fast path from jsexecute.js: positive numbers index directly
+        // after int32 truncation; undefined past the end is the empty string.
+        if is_num(idx) {
+            let x: f64 = std.f64.from_bits(idx)
+            if x >= 1.0 {
+                let ii: i64 = js_int32_number(x) - 1
+                if ii >= 0 && ii < list_len(a).to_i64() { return rd64(list_data(a) + ii.to_u64() * 8u64) }
+                return empty_value()
+            }
+        }
+        list_get_inner(a, idx)
+    }
+}
+
+@export("rt_list_push")
+pub fn rt_list_push(l: u32, v: u64) {
+    provide { std.Unsafe, Heap } {
+        if l == 0u32 { return }
+        let a: u64 = l.to_u64()
+        let len: u32 = list_len(a)
+        if len == 0xffff_ffffu32 { return }
+        if !list_grow_inner(a, len + 1u32) { return }
+        wr64(list_data(a) + len.to_u64() * 8u64, v)
+        wr32(a + 4u64, len + 1u32)
+        list_note_value(a, v)
+    }
+}
+
+@export("rt_list_insert")
+pub fn rt_list_insert(l: u32, idx: u64, v: u64) {
+    provide { std.Unsafe, Heap } {
+        if l == 0u32 { return }
+        let a: u64 = l.to_u64()
+        let len: u32 = list_len(a)
+        if len == 0xffff_ffffu32 { return }
+        let index: i64 = list_index(idx, len + 1u32)
+        if index < 0 { return }
+        if !list_grow_inner(a, len + 1u32) { return }
+        let data: u64 = list_data(a)
+        let i: i64 = len.to_i64()
+        while i > index {
+            wr64(data + i.to_u64() * 8u64, rd64(data + (i - 1).to_u64() * 8u64))
+            i -= 1
+        }
+        wr64(data + index.to_u64() * 8u64, v)
+        wr32(a + 4u64, len + 1u32)
+        list_note_value(a, v)
+    }
+}
+
+@export("rt_list_replace")
+pub fn rt_list_replace(l: u32, idx: u64, v: u64) {
+    provide { std.Unsafe, Heap } {
+        if l == 0u32 { return }
+        let a: u64 = l.to_u64()
+        let index: i64 = list_index(idx, list_len(a))
+        if index < 0 { return }
+        wr64(list_data(a) + index.to_u64() * 8u64, v)
+        list_note_value(a, v)
+    }
+}
+
+@export("rt_list_delete")
+pub fn rt_list_delete(l: u32, idx: u64) {
+    provide { std.Unsafe, Heap } {
+        if l == 0u32 { return }
+        let a: u64 = l.to_u64()
+        if is_str(idx) && exact_ascii_word(str_ptr(idx), "all") {
+            wr32(a + 4u64, 0u32)
+            wr32(a + 12u64, list_flags(a) | ALLNUM)
+            return
+        }
+        let len: u32 = list_len(a)
+        let index: i64 = list_index(idx, len)
+        if index < 0 { return }
+        let data: u64 = list_data(a)
+        let i: i64 = index
+        while i + 1 < len.to_i64() {
+            wr64(data + i.to_u64() * 8u64, rd64(data + (i + 1).to_u64() * 8u64))
+            i += 1
+        }
+        wr32(a + 4u64, len - 1u32)
+    }
+}
+
+@export("rt_list_clear")
+pub fn rt_list_clear(l: u32) {
+    provide { std.Unsafe, Heap } {
+        if l != 0u32 {
+            wr32(l.to_u64() + 4u64, 0u32)
+            wr32(l.to_u64() + 12u64, list_flags(l.to_u64()) | ALLNUM)
+        }
+    }
+}
+
+priv fn list_find_inner(l: u32, item: u64) -> f64 needs { std.Unsafe, Heap } {
+    if l == 0u32 { return 0.0 }
+    let a: u64 = l.to_u64()
+    let len: u64 = list_len(a).to_u64()
+    let data: u64 = list_data(a)
+    if len == 0u64 || data == 0u64 { return 0.0 }
+
+    let numeric: u32 = compare_number(item)
+    let needle: f64 = rdf64(SCRATCH_NUM)
+    if numeric == 1u32 && (list_flags(a) & ALLNUM) != 0u32 {
+        // ALLNUM promises finite non-NaN f64 elements, so this stays a tight
+        // word loop and never enters the string/compare slow path.
+        let i: u64 = 0u64
+        while i < len {
+            let ev: u64 = rd64(data + i * 8u64)
+            if std.f64.from_bits(ev) == needle { return (i + 1u64).to_f64() }
+            i += 1u64
+        }
+        return 0.0
+    }
+    let i: u64 = 0u64
+    while i < len {
+        if eq_inner(rd64(data + i * 8u64), item) == 1u32 { return (i + 1u64).to_f64() }
+        i += 1u64
+    }
+    0.0
+}
+
+@export("rt_list_find")
+pub fn rt_list_find(l: u32, item: u64) -> f64 {
+    provide { std.Unsafe, Heap } {
+        list_find_inner(l, item)
+    }
+}
+
+@export("rt_list_has")
+pub fn rt_list_has(l: u32, item: u64) -> u32 {
+    provide { std.Unsafe, Heap } {
+        if list_find_inner(l, item) != 0.0 { 1u32 } else { 0u32 }
+    }
+}
+
+priv fn value_text_len(v: u64) -> u32 needs { std.Unsafe, Heap } {
+    if is_str(v) { return rd32(str_ptr(v)) }
+    if is_bool(v) { return if (v & 1u64) == 1u64 { 4u32 } else { 5u32 } }
+    js_number_units(std.f64.from_bits(v))
+}
+
+priv fn write_value_text(v: u64, dst: u64) -> u32 needs { std.Unsafe, Heap } {
+    if is_str(v) {
+        let p: u64 = str_ptr(v)
+        let len: u32 = rd32(p)
+        copy_units(dst, str_data(p), len.to_u64())
+        return len
+    }
+    if is_bool(v) {
+        let word: str = if (v & 1u64) == 1u64 { "true" } else { "false" }
+        for i in 0..word.len() { wr16(dst + i * 2u64, word.byte(i).to_u16()) }
+        return word.len().to_u32()
+    }
+    let n: u32 = js_number_units(std.f64.from_bits(v))
+    copy_units(dst, SCRATCH_TEXT, n.to_u64())
+    n
+}
+
+@export("rt_list_string")
+pub fn rt_list_string(l: u32) -> u64 {
+    provide { std.Unsafe, Heap } {
+        if l == 0u32 { return empty_value() }
+        let a: u64 = l.to_u64()
+        let len: u64 = list_len(a).to_u64()
+        let data: u64 = list_data(a)
+        if len == 0u64 { return empty_value() }
+        let allsingle: bool = true
+        let total: u64 = 0u64
+        let i: u64 = 0u64
+        while i < len {
+            let n: u32 = value_text_len(rd64(data + i * 8u64))
+            if n != 1u32 { allsingle = false }
+            total += n.to_u64()
+            i += 1u64
+        }
+        let spaces: bool = !allsingle
+        if spaces { total += len - 1u64 }
+        if total == 0u64 { return empty_value() }
+        if total > 0x3fff_ffffu64 { return empty_value() }
+        let out: u32 = alloc_string(total.to_u32())
+        let dst: u64 = str_data(out.to_u64())
+        let pos: u64 = 0u64
+        i = 0u64
+        while i < len {
+            if spaces && i != 0u64 {
+                wr16(dst + pos * 2u64, 32u16)
+                pos += 1u64
+            }
+            let n: u32 = write_value_text(rd64(data + i * 8u64), dst + pos * 2u64)
+            pos += n.to_u64()
+            i += 1u64
+        }
+        box_str_ptr(out)
+    }
+}
+
+@export("rt_list_copy")
+pub fn rt_list_copy(dst: u32, src: u32) {
+    provide { std.Unsafe, Heap } {
+        if dst == 0u32 || src == 0u32 { return }
+        if dst == src { return }
+        let d: u64 = dst.to_u64()
+        let s: u64 = src.to_u64()
+        let len: u32 = list_len(s)
+        let ndata: u32 = 0u32
+        if len != 0u32 {
+            ndata = block_alloc(len.to_u64() * 8u64)
+            if ndata == 0u32 { return }
+            copy_bytes(ndata.to_u64(), list_data(s), len.to_u64() * 8u64)
+        }
+        let old: u64 = list_data(d)
+        let oldflags: u32 = list_flags(d)
+        if old != 0u64 && (oldflags & STATIC) == 0u32 { fixed_free_inner(old.to_u32()) }
+        wr32(d, ndata)
+        wr32(d + 4u64, len)
+        wr32(d + 8u64, len)
+        wr32(d + 12u64, list_flags(s) & ALLNUM)
+    }
+}
+
+// Command buffer and pen state. rt_cmd() itself is a fixed 64-byte struct.
+priv fn cmd_ptr(kind: u32) -> u64 {
+    if kind == 0u32 { CMD } else if kind == 1u32 { CMD + 12u64 } else { CMD + 24u64 }
+}
+
+priv fn cmd_item_size(kind: u32) -> u64 {
+    if kind == 0u32 { 40u64 } else if kind == 1u32 { 64u64 } else { 12u64 }
+}
+
+priv fn cmd_initial_cap(kind: u32) -> u32 {
+    if kind == 0u32 { 1024u32 } else if kind == 1u32 { 64u32 } else { 128u32 }
+}
+
+priv fn cmd_grow_inner(kind: u32) -> bool needs { std.Unsafe, Heap } {
+    if kind > 2u32 { return false }
+    let h: u64 = cmd_ptr(kind)
+    let ptr: u32 = rd32(h)
+    let cap: u32 = rd32(h + 8u64)
+    let newcap: u32 = if cap == 0u32 { cmd_initial_cap(kind) } else { cap * 2u32 }
+    let bytes64: u64 = newcap.to_u64() * cmd_item_size(kind)
+    if bytes64 > 0xffff_ffffu64 { return false }
+    let np: u32 = fixed_alloc_inner(bytes64.to_u32())
+    if np == 0u32 { return false }
+    let count: u32 = rd32(h + 4u64)
+    if ptr != 0u32 && count != 0u32 {
+        copy_bytes(np.to_u64(), ptr.to_u64(), count.to_u64() * cmd_item_size(kind))
+        fixed_free_inner(ptr)
+    }
+    wr32(h, np)
+    wr32(h + 8u64, newcap)
+    true
+}
+
+priv fn cmd_ensure(kind: u32) -> bool needs { std.Unsafe, Heap } {
+    let h: u64 = cmd_ptr(kind)
+    let count: u32 = rd32(h + 4u64)
+    let cap: u32 = rd32(h + 8u64)
+    if count < cap { return true }
+    if !cmd_grow_inner(kind) { return false }
+    rd32(h + 4u64) < rd32(h + 8u64) || rd32(h + 4u64) == 0u32
+}
+
+@export("rt_cmd_grow")
+pub fn rt_cmd_grow(kind: u32) {
+    provide { std.Unsafe, Heap } {
+        let _ = cmd_grow_inner(kind)
+    }
+}
+
+priv fn cmd_add_run(kind: u32, first: u32) needs { std.Unsafe, Heap } {
+    let last: u32 = rd32(CMD + 40u64)
+    let count: u32 = rd32(CMD + 28u64)
+    if last == kind && count != 0u32 {
+        let rp: u64 = rd32(CMD + 24u64).to_u64() + (count - 1u32).to_u64() * 12u64
+        wr32(rp + 8u64, rd32(rp + 8u64) + 1u32)
+        return
+    }
+    if !cmd_ensure(2u32) { return }
+    let idx: u32 = rd32(CMD + 28u64)
+    let rp: u64 = rd32(CMD + 24u64).to_u64() + idx.to_u64() * 12u64
+    wr32(rp, kind)
+    wr32(rp + 4u64, first)
+    wr32(rp + 8u64, 1u32)
+    wr32(CMD + 28u64, idx + 1u32)
+    wr32(CMD + 40u64, kind)
+}
+
+@export("rt_cmd")
+pub fn rt_cmd() -> u32 { CMD.to_u32() }
+
+@export("rt_cmd_reset")
+pub fn rt_cmd_reset() {
+    provide { std.Unsafe, Heap } {
+        wr32(CMD + 4u64, 0u32)
+        wr32(CMD + 16u64, 0u32)
+        wr32(CMD + 28u64, 0u32)
+        wr32(CMD + 36u64, 0u32)
+        wr32(CMD + 40u64, 0xffff_ffffu32)
+    }
+}
+
+@export("rt_io")
+pub fn rt_io() -> u32 { IO.to_u32() }
+
+@export("rt_metrics")
+pub fn rt_metrics(count: u32) -> u32 {
+    provide { std.Unsafe, Heap } {
+        let cur: u32 = rd32(ctrl(C_METRICS))
+        if cur != 0u32 && rd32(ctrl(C_METRICS_COUNT)) >= count { return cur }
+        let bytes: u64 = count.to_u64() * 32u64
+        if bytes > 0xffff_ffffu64 { return cur }
+        let p: u32 = fixed_alloc_inner(bytes.to_u32())
+        if p != 0u32 {
+            wr32(ctrl(C_METRICS), p)
+            wr32(ctrl(C_METRICS_COUNT), count)
+        }
+        if p == 0u32 { cur } else { p }
+    }
+}
+
+priv fn emit_pen_line(t: u64, x0in: f64, y0in: f64, x1in: f64, y1in: f64) needs { std.Unsafe, Heap } {
+    if !cmd_ensure(0u32) { return }
+    if rd32(t + T_PEN) == PEN_STALE {
+        wr32(t + T_PEN, 0u32)
+        update_pen_color(t)
+    }
+    let diameter: f64 = rdf64(t + 128u64)
+    let offset: f64 = if diameter == 1.0 || diameter == 3.0 { 0.5 } else { 0.0 }
+    let x0: f64 = x0in + offset
+    let y0: f64 = y0in + offset
+    let x1: f64 = x1in + offset
+    let y1: f64 = y1in + offset
+    let dx: f64 = x1 - x0
+    let dy: f64 = y1 - y0
+    let len: f64 = std.f64.sqrt(dx * dx + dy * dy)
+    let idx: u32 = rd32(CMD + 4u64)
+    let q: u64 = rd32(CMD).to_u64() + idx.to_u64() * 40u64
+    // Target RGBA is already premultiplied as required by the contract.
+    wrf32(q, rdf32(t + 168u64))
+    wrf32(q + 4u64, rdf32(t + 172u64))
+    wrf32(q + 8u64, rdf32(t + 176u64))
+    wrf32(q + 12u64, rdf32(t + 180u64))
+    wrf32(q + 16u64, diameter.to_f32())
+    wrf32(q + 20u64, len.to_f32())
+    wrf32(q + 24u64, x0.to_f32())
+    wrf32(q + 28u64, (-y0).to_f32())
+    wrf32(q + 32u64, dx.to_f32())
+    wrf32(q + 36u64, (-dy).to_f32())
+    wr32(CMD + 4u64, idx + 1u32)
+    cmd_add_run(0u32, idx)
+}
+
+@export("rt_pen_clear")
+pub fn rt_pen_clear() {
+    provide { std.Unsafe, Heap } {
+        wr32(CMD + 4u64, 0u32)
+        wr32(CMD + 16u64, 0u32)
+        wr32(CMD + 28u64, 0u32)
+        wr32(CMD + 36u64, 1u32)
+        wr32(CMD + 40u64, 0xffff_ffffu32)
+    }
+}
+
+priv fn clamp_js(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn wrap_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    let range: f64 = hi - lo + 1.0
+    x - ((x - lo) / range).floor() * range
+}
+
+priv fn update_pen_color(t: u64) needs { std.Unsafe, Heap } {
+    let h: f64 = rdf64(t + 136u64) * 360.0 / 100.0
+    if h < 0.0 || h >= 360.0 {
+        h = h % 360.0
+        if h < 0.0 { h += 360.0 }
+    }
+    let s: f64 = clamp_js(rdf64(t + 144u64) / 100.0, 0.0, 1.0)
+    let v: f64 = clamp_js(rdf64(t + 152u64) / 100.0, 0.0, 1.0)
+    let a: f64 = 1.0 - rdf64(t + 160u64) / 100.0
+    let ii: f64 = (h / 60.0).floor()
+    let f: f64 = h / 60.0 - ii
+    let p: f64 = channel(v * (1.0 - s), a)
+    let q: f64 = channel(v * (1.0 - s * f), a)
+    let k: f64 = channel(v * (1.0 - s * (1.0 - f)), a)
+    let m: f64 = channel(v, a)
+    let r: f64 = if ii == 0.0 || ii == 5.0 { m } else if ii == 1.0 { q } else if ii == 4.0 { k } else { p }
+    let g: f64 = if ii == 1.0 || ii == 2.0 { m } else if ii == 0.0 { k } else if ii == 3.0 { q } else { p }
+    let b: f64 = if ii == 3.0 || ii == 4.0 { m } else if ii == 2.0 { k } else if ii == 5.0 { q } else { p }
+    wrf32(t + 168u64, r.to_f32())
+    wrf32(t + 172u64, g.to_f32())
+    wrf32(t + 176u64, b.to_f32())
+    wrf32(t + 180u64, a.to_f32())
+}
+
+@inline(always)
+priv fn channel(x: f64, a: f64) -> f64 { (x * 255.0).floor() / 255.0 * a }
+
+// Setting a colour goes RGB -> HSV -> RGB in TurboWarp, which can shift a channel by one.
+// The outcome per colour is remembered (packed input + 1, r, g, b), and the HSV
+// parameters are only worked out when a pen parameter block needs them.
+// T_PEN: 0 = both forms valid, packed+1 = HSV pending, PEN_STALE = drawing colour pending.
+pub const T_PEN: u64 = 240
+pub const PEN_STALE: u32 = 0xffff_ffff
+priv fn pen_rgb(t: u64, packed: u32) needs { std.Unsafe, Heap } {
+    wr32(t + T_PEN, packed + 1u32)
+    if rdf64(t + 160u64) != 0.0 {
+        pen_hsv(t)
+        wr32(t + T_PEN, PEN_STALE)
+        return
+    }
+    let slot: u64 = rd32(ctrl(C_COLORS)).to_u64() + (((packed ^ (packed >> 9u32)) & 16383u32) * 16u32).to_u64()
+    if rd32(slot) == packed + 1u32 {
+        wr32(t + 168u64, rd32(slot + 4u64))
+        wr64(t + 172u64, rd64(slot + 8u64))
+        wrf32(t + 180u64, 1.0f32)
+        return
+    }
+    pen_hsv(t)
+    update_pen_color(t)
+    wr32(slot, packed + 1u32)
+    wr32(slot + 4u64, rd32(t + 168u64))
+    wr64(slot + 8u64, rd64(t + 172u64))
+}
+
+// Bring the HSV parameters up to date with the last colour set.
+priv fn pen_hsv(t: u64) needs { std.Unsafe, Heap } {
+    let packed: u32 = rd32(t + T_PEN)
+    if packed == 0u32 || packed == PEN_STALE { return }
+    wr32(t + T_PEN, 0u32)
+    let c: u32 = packed - 1u32
+    pen_hsv_from_rgb(t, (c >> 16u32) & 255u32, (c >> 8u32) & 255u32, c & 255u32)
+}
+
+priv fn pen_hsv_from_rgb(t: u64, ri: u32, gi: u32, bi: u32) needs { std.Unsafe, Heap } {
+    let rf: f64 = ri.to_f64() / 255.0
+    let gf: f64 = gi.to_f64() / 255.0
+    let bf: f64 = bi.to_f64() / 255.0
+    let x: f64 = std.num.min(rf, std.num.min(gf, bf))
+    let v: f64 = std.num.max(rf, std.num.max(gf, bf))
+    let h: f64 = 0.0
+    let s: f64 = 0.0
+    if x != v {
+        let f: f64 = if rf == x { gf - bf } else if gf == x { bf - rf } else { rf - gf }
+        let i: f64 = if rf == x { 3.0 } else if gf == x { 5.0 } else { 1.0 }
+        h = (i - f / (v - x)) * 60.0
+        if h == 360.0 { h = 0.0 }
+        s = (v - x) / v
+    }
+    wrf64(t + 136u64, h / 360.0 * 100.0)
+    wrf64(t + 144u64, s * 100.0)
+    wrf64(t + 152u64, v * 100.0)
+}
+
+priv fn parse_hex_color_units(p: u64) -> u32 needs { std.Unsafe, Heap } {
+    // Returns packed RGB, or 0xffffffff when Color.hexToRgb would return null.
+    let len: u64 = rd32(p).to_u64()
+    let d: u64 = str_data(p)
+    if len != 4u64 && len != 7u64 { return 0xffff_ffffu32 }
+    if rd16(d) != 35u16 { return 0xffff_ffffu32 }
+    // Color.hexToRgb delegates to JavaScript parseInt(hex, 16): leading
+    // whitespace and a sign are accepted, scanning stops at the first non-hex
+    // unit, and only then is the total string length (3 or 6 after '#') checked.
+    let digits: u64 = len - 1u64
+    let i: u64 = 1u64
+    while i < len && is_js_space(rd16(d + i * 2u64)) { i += 1u64 }
+    let sign: i64 = 1
+    if i < len && (rd16(d + i * 2u64) == 43u16 || rd16(d + i * 2u64) == 45u16) {
+        if rd16(d + i * 2u64) == 45u16 { sign = -1 }
+        i += 1u64
+    }
+    let magnitude: u32 = 0u32
+    let any: bool = false
+    while i < len {
+        let hd: u32 = hex_digit(rd16(d + i * 2u64))
+        if hd >= 16u32 { i = len } else {
+            any = true
+            magnitude = magnitude * 16u32 + hd
+            i += 1u64
+        }
+    }
+    if !any { return 0xffff_ffffu32 }
+    let value: i64 = magnitude.to_i64() * sign
+    if digits == 3u64 {
+        let r: i64 = (value / 256) & 15
+        let g: i64 = (value / 16) & 15
+        let b: i64 = value & 15
+        return (((r * 17) << 16) | ((g * 17) << 8) | (b * 17)).to_u32()
+    }
+    (value & 0xff_ffff).to_u32()
+}
+
+@export("rt_pen_color")
+pub fn rt_pen_color(t32: u32, color: u64) {
+    provide { std.Unsafe, Heap } {
+        if t32 == 0u32 { return }
+        let t: u64 = t32.to_u64()
+        let r: u32 = 0u32
+        let g: u32 = 0u32
+        let b: u32 = 0u32
+        if is_str(color) {
+            let p: u64 = str_ptr(color)
+            if rd32(p) > 0u32 && rd16(str_data(p)) == 35u16 {
+                let rgb: u32 = parse_hex_color_units(p)
+                let packed: u32 = if rgb == 0xffff_ffffu32 { 0u32 } else { rgb }
+                r = (packed >> 16u32) & 255u32
+                g = (packed >> 8u32) & 255u32
+                b = packed & 255u32
+                wrf64(t + 160u64, 0.0)
+                pen_rgb(t, packed)
+                return
+            }
+        }
+        let decimal: f64 = value_num(color)
+        let bits: u64 = js_int32_number(decimal).to_u64() & 0xffff_ffffu64
+        let a: u32 = ((bits >> 24u64) & 255u64).to_u32()
+        r = ((bits >> 16u64) & 255u64).to_u32()
+        g = ((bits >> 8u64) & 255u64).to_u32()
+        b = (bits & 255u64).to_u32()
+        let aa: f64 = (if a > 0u32 { a } else { 255u32 }).to_f64()
+        wrf64(t + 160u64, 100.0 * (1.0 - aa / 255.0))
+        pen_rgb(t, (r << 16u32) | (g << 8u32) | b)
+    }
+}
+
+priv fn pen_param_inner(t32: u32, param: u32, value: f64) needs { std.Unsafe, Heap } {
+    if t32 == 0u32 || param > 3u32 { return }
+    let t: u64 = t32.to_u64()
+    pen_hsv(t)
+    // The drawing colour is worked out by the next line, not for every parameter set.
+    wr32(t + T_PEN, PEN_STALE)
+    let off: u64 = 136u64 + param.to_u64() * 8u64
+    let nv: f64 = if param == 0u32 { wrap_clamp(value, 0.0, 100.0) } else { clamp_js(value, 0.0, 100.0) }
+    wrf64(t + off, nv)
+}
+
+@export("rt_pen_param")
+pub fn rt_pen_param(t32: u32, param: u32, value: f64) {
+    provide { std.Unsafe, Heap } {
+        pen_param_inner(t32, param, value)
+    }
+}
+
+@export("rt_pen_param_change")
+pub fn rt_pen_param_change(t32: u32, param: u32, value: f64) {
+    provide { std.Unsafe, Heap } {
+        if t32 == 0u32 || param > 3u32 { return }
+        let t: u64 = t32.to_u64()
+        pen_hsv(t)
+        let off: u64 = 136u64 + param.to_u64() * 8u64
+        pen_param_inner(t32, param, rdf64(t + off) + value)
+    }
+}
+
+priv fn clamp_pen_size(size: f64) -> f64 needs { std.Unsafe, Heap } {
+    if rd32(IO + 56u64) != 0u32 || rd32(IO + 52u64) == 0u32 {
+        if size > 0.0 { size } else if size == 0.0 { 0.0 } else if size != size { size } else { 0.0 }
+    } else {
+        clamp_js(size, 1.0, 1200.0)
+    }
+}
+
+priv fn pen_size_inner(t32: u32, size: f64) needs { std.Unsafe, Heap } {
+    if t32 != 0u32 { wrf64(t32.to_u64() + 128u64, clamp_pen_size(size)) }
+}
+
+@export("rt_pen_size")
+pub fn rt_pen_size(t32: u32, size: f64) {
+    provide { std.Unsafe, Heap } {
+        pen_size_inner(t32, size)
+    }
+}
+
+@export("rt_pen_size_change")
+pub fn rt_pen_size_change(t32: u32, size: f64) {
+    provide { std.Unsafe, Heap } {
+        if t32 != 0u32 { pen_size_inner(t32, rdf64(t32.to_u64() + 128u64) + size) }
+    }
+}
+
+@export("rt_pen_down")
+pub fn rt_pen_down(t32: u32) {
+    provide { std.Unsafe, Heap } {
+        if t32 == 0u32 { return }
+        let t: u64 = t32.to_u64()
+        wr32(t + 120u64, 1u32)
+        emit_pen_line(t, rdf64(t), rdf64(t + 8u64), rdf64(t), rdf64(t + 8u64))
+    }
+}
+
+@export("rt_pen_up")
+pub fn rt_pen_up(t32: u32) {
+    provide { std.Unsafe, Heap } {
+        if t32 != 0u32 { wr32(t32.to_u64() + 120u64, 0u32) }
+    }
+}
+
+@export("rt_pen_stamp")
+pub fn rt_pen_stamp(t32: u32) {
+    provide { std.Unsafe, Heap } {
+        if t32 == 0u32 { return }
+        if !cmd_ensure(1u32) { return }
+        let t: u64 = t32.to_u64()
+        let idx: u32 = rd32(CMD + 16u64)
+        let q: u64 = rd32(CMD + 12u64).to_u64() + idx.to_u64() * 64u64
+        let costume: i32 = rd32(t + 188u64).to_i32() + rd32(t + 96u64).to_i32()
+        wrf32(q, costume.to_f32())
+        wrf32(q + 4u64, rdf64(t).to_f32())
+        wrf32(q + 8u64, rdf64(t + 8u64).to_f32())
+        wrf32(q + 12u64, rdf64(t + 16u64).to_f32())
+        wrf32(q + 16u64, rdf64(t + 24u64).to_f32())
+        wrf32(q + 20u64, rd32(t + 108u64).to_f32())
+        for i in 0..7u64 {
+            wrf32(q + 24u64 + i * 4u64, rdf64(t + 40u64 + i * 8u64).to_f32())
+        }
+        wrf32(q + 52u64, 0.0f32)
+        wrf32(q + 56u64, 0.0f32)
+        wrf32(q + 60u64, 0.0f32)
+        wr32(CMD + 16u64, idx + 1u32)
+        cmd_add_run(1u32, idx)
+    }
+}
+
+// Targets. Private cache at +200: valid, center offset x/y, half extents x/y.
+priv fn target_invalidate(t: u64) needs { std.Unsafe, Heap } {
+    wr32(t + 200u64, 0u32)
+    wr32(t + 196u64, 1u32)
+}
+
+priv fn target_metrics_entry(t: u64) -> u64 needs { std.Unsafe, Heap } {
+    let base: u32 = rd32(ctrl(C_METRICS))
+    if base == 0u32 { return 0u64 }
+    let costume: i32 = rd32(t + 188u64).to_i32() + rd32(t + 96u64).to_i32()
+    if costume < 0 || costume >= rd32(ctrl(C_METRICS_COUNT)).to_i32() { return 0u64 }
+    base.to_u64() + costume.to_u64() * 32u64
+}
+
+priv fn single(x: f64) -> f64 { x.to_f32().to_f64() }
+
+priv fn target_compute_cache(t: u64) -> bool needs { std.Unsafe, Heap } {
+    if rd32(t + 200u64) == 1u32 { return true }
+    let m: u64 = target_metrics_entry(t)
+    if m == 0u64 { return false }
+    let width: f64 = rdf64(m)
+    let height: f64 = rdf64(m + 8u64)
+    let centerx: f64 = rdf64(m + 16u64)
+    let centery: f64 = rdf64(m + 24u64)
+    let style: u32 = rd32(t + 108u64)
+    let dir: f64 = if style == 2u32 { 90.0 } else if style == 1u32 { 90.0 } else { rdf64(t + 16u64) }
+    let flip: f64 = if style == 1u32 && rdf64(t + 16u64) < 0.0 { -1.0 } else { 1.0 }
+    let rotation: f64 = (270.0 - dir) * std.f64.PI / 180.0
+    // scratch-render keeps every step in Float32Arrays, and the fence rounds with ceil/floor,
+    // so the same rounding has to happen at the same places.
+    let c: f64 = single(std.f64.cos(rotation))
+    let s: f64 = single(std.f64.sin(rotation))
+    let sizex: f64 = single(flip * rdf64(t + 24u64))
+    let sizey: f64 = single(rdf64(t + 24u64))
+    let adjx: f64 = single((centerx - width / 2.0) * sizex / 100.0)
+    let adjy: f64 = -single((centery - height / 2.0) * sizey / 100.0)
+    let sw: f64 = single(width * sizex / 100.0)
+    let sh: f64 = single(height * sizey / 100.0)
+    let cx: f64 = c * adjx + (-s) * adjy
+    let cy: f64 = s * adjx + c * adjy
+    let hx: f64 = std.f64.abs(0.5 * single(sw * c)) + std.f64.abs(0.5 * single(sh * (-s)))
+    let hy: f64 = std.f64.abs(0.5 * single(sw * s)) + std.f64.abs(0.5 * single(sh * c))
+    wrf64(t + 208u64, cx)
+    wrf64(t + 216u64, cy)
+    wrf64(t + 224u64, hx)
+    wrf64(t + 232u64, hy)
+    // Positions inside this box cannot touch the fence. Slightly small on purpose; the
+    // exact rule decides near the edge.
+    let inset: f64 = (std.num.min(hx * 2.0, hy * 2.0) / 2.0).floor()
+    let sx: f64 = rdf64(IO + 32u64) / 2.0 - std.num.min(15.0, inset)
+    let sy: f64 = rdf64(IO + 40u64) / 2.0 - std.num.min(15.0, inset)
+    wrf32(t + 204u64, (0.01 - sx - cx - hx).to_f32())
+    wrf32(t + 244u64, (sx - cx + hx - 0.01).to_f32())
+    wrf32(t + 248u64, (0.01 - sy - cy - hy).to_f32())
+    wrf32(t + 252u64, (sy - cy + hy - 0.01).to_f32())
+    wr32(t + 200u64, 1u32)
+    true
+}
+
+priv fn fenced_position(t: u64, nx: f64, ny: f64) needs { std.Unsafe, Heap } {
+    if rd32(IO + 48u64) == 0u32 || !target_compute_cache(t) {
+        wrf64(SCRATCH_NUM, nx)
+        wrf64(SCRATCH_NUM + 8u64, ny)
+        return
+    }
+    // A drawable sits on whole pixels: Math.round of the position.
+    let x: f64 = (rdf64(t) + 0.5).floor()
+    let y: f64 = (rdf64(t + 8u64) + 0.5).floor()
+    let dx: f64 = nx - x
+    let dy: f64 = ny - y
+    let cx: f64 = rdf64(t + 208u64)
+    let cy: f64 = rdf64(t + 216u64)
+    let hx: f64 = rdf64(t + 224u64)
+    let hy: f64 = rdf64(t + 232u64)
+    let mx: f64 = single(cx + x)
+    let my: f64 = single(cy + y)
+    let left: f64 = mx - hx
+    let right: f64 = mx + hx
+    let top: f64 = my + hy
+    let bottom: f64 = my - hy
+    let inset: f64 = (std.num.min(hx * 2.0, hy * 2.0) / 2.0).floor()
+    let sx: f64 = rdf64(IO + 32u64) / 2.0 - std.num.min(15.0, inset)
+    let sy: f64 = rdf64(IO + 40u64) / 2.0 - std.num.min(15.0, inset)
+    let outx: f64 = nx
+    let outy: f64 = ny
+    if right + dx < -sx {
+        outx = (x - (sx + right)).ceil()
+    } else if left + dx > sx {
+        outx = (x + (sx - left)).floor()
+    }
+    if top + dy < -sy {
+        outy = (y - (sy + top)).ceil()
+    } else if bottom + dy > sy {
+        outy = (y + (sy - bottom)).floor()
+    }
+    wrf64(SCRATCH_NUM, outx)
+    wrf64(SCRATCH_NUM + 8u64, outy)
+}
+
+priv fn target_goto_inner(t: u64, x: f64, y: f64) needs { std.Unsafe, Heap } {
+    if rd32(t + 124u64) != 0u32 { return }
+    let ox: f64 = rdf64(t)
+    let oy: f64 = rdf64(t + 8u64)
+    let nx: f64 = x
+    let ny: f64 = y
+    if rd32(t + 200u64) != 1u32 || !(x > rdf32(t + 204u64).to_f64() && x < rdf32(t + 244u64).to_f64() && y > rdf32(t + 248u64).to_f64() && y < rdf32(t + 252u64).to_f64()) {
+        fenced_position(t, x, y)
+        nx = rdf64(SCRATCH_NUM)
+        ny = rdf64(SCRATCH_NUM + 8u64)
+    }
+    wrf64(t, nx)
+    wrf64(t + 8u64, ny)
+    wr32(t + 196u64, 1u32)
+    if rd32(t + 120u64) != 0u32 { emit_pen_line(t, ox, oy, nx, ny) }
+}
+
+@export("rt_goto")
+pub fn rt_goto(t32: u32, x: f64, y: f64) {
+    provide { std.Unsafe, Heap } {
+        if t32 != 0u32 { target_goto_inner(t32.to_u64(), x, y) }
+    }
+}
+
+@export("rt_set_x")
+pub fn rt_set_x(t32: u32, x: f64) {
+    provide { std.Unsafe, Heap } {
+        if t32 != 0u32 { target_goto_inner(t32.to_u64(), x, rdf64(t32.to_u64() + 8u64)) }
+    }
+}
+
+@export("rt_set_y")
+pub fn rt_set_y(t32: u32, y: f64) {
+    provide { std.Unsafe, Heap } {
+        if t32 != 0u32 { target_goto_inner(t32.to_u64(), rdf64(t32.to_u64()), y) }
+    }
+}
+
+@export("rt_move")
+pub fn rt_move(t32: u32, steps: f64) {
+    provide { std.Unsafe, Heap } {
+        if t32 == 0u32 { return }
+        let t: u64 = t32.to_u64()
+        let radians: f64 = (90.0 - rdf64(t + 16u64)) * std.f64.PI / 180.0
+        target_goto_inner(t, rdf64(t) + steps * std.f64.cos(radians), rdf64(t + 8u64) + steps * std.f64.sin(radians))
+    }
+}
+
+priv fn dir_inner(t32: u32, direction: f64) needs { std.Unsafe, Heap } {
+    if t32 == 0u32 || rd32(t32.to_u64() + 124u64) != 0u32 { return }
+    if direction != direction || direction == std.f64.INFINITY || direction == std.f64.NEG_INFINITY { return }
+    let t: u64 = t32.to_u64()
+    wrf64(t + 16u64, wrap_clamp(direction, -179.0, 180.0))
+    target_invalidate(t)
+}
+
+@export("rt_dir")
+pub fn rt_dir(t32: u32, direction: f64) {
+    provide { std.Unsafe, Heap } {
+        dir_inner(t32, direction)
+    }
+}
+
+@export("rt_size")
+pub fn rt_size(t32: u32, size: f64) {
+    provide { std.Unsafe, Heap } {
+        if t32 == 0u32 || rd32(t32.to_u64() + 124u64) != 0u32 { return }
+        let t: u64 = t32.to_u64()
+        let out: f64 = size
+        let m: u64 = target_metrics_entry(t)
+        if m != 0u64 && rd32(IO + 48u64) != 0u32 {
+            let w: f64 = rdf64(m)
+            let h: f64 = rdf64(m + 8u64)
+            let minscale: f64 = std.num.min(1.0, std.num.max(5.0 / w, 5.0 / h))
+            let maxscale: f64 = std.num.min((1.5 * rdf64(IO + 32u64)) / w, (1.5 * rdf64(IO + 40u64)) / h)
+            out = clamp_js(size / 100.0, minscale, maxscale) * 100.0
+        }
+        wrf64(t + 24u64, out)
+        target_invalidate(t)
+    }
+}
+
+priv fn set_costume_index(t: u64, index: f64) needs { std.Unsafe, Heap } {
+    let count: i32 = rd32(t + 192u64).to_i32()
+    if count <= 0 { return }
+    let muti: f64 = round_js(index)
+    if muti != muti || muti == std.f64.INFINITY || muti == std.f64.NEG_INFINITY || muti == 0.0 { muti = 0.0 }
+    let range: f64 = count.to_f64()
+    let wrapped: f64 = muti - (muti / range).floor() * range
+    wr32(t + 96u64, wrapped.to_u32())
+    target_invalidate(t)
+}
+
+priv fn is_whitespace_string_value(v: u64) -> bool needs { std.Unsafe, Heap } {
+    if !is_str(v) { return false }
+    let p: u64 = str_ptr(v)
+    let len: u64 = rd32(p).to_u64()
+    let d: u64 = str_data(p)
+    for i in 0..len {
+        if !is_js_space(rd16(d + i * 2u64)) { return false }
+    }
+    true
+}
+
+priv fn costume_name_index(t: u64, sv: u64) -> i32 needs { std.Unsafe, Heap } {
+    if !is_str(sv) { return -1 }
+    let node: u64 = rd32(ctrl(C_COSTUMES)).to_u64()
+    let base: u32 = rd32(t + 188u64)
+    let count: u32 = rd32(t + 192u64)
+    let sp: u64 = str_ptr(sv)
+    let slen: u64 = rd32(sp).to_u64()
+    while node != 0u64 {
+        if rd32(node + 4u64) == base && rd32(node + 8u64) == count {
+            let names: u64 = rd32(node + 12u64).to_u64()
+            for i in 0..count.to_u64() {
+                let nv: u64 = rd64(names + i * 8u64)
+                if is_str(nv) {
+                    let np: u64 = str_ptr(nv)
+                    if utf16_equal_exact(str_data(np), rd32(np).to_u64(), str_data(sp), slen) { return i.to_i32() }
+                }
+            }
+        }
+        node = rd32(node).to_u64()
+    }
+    -1
+}
+
+@export("rt_costume_names")
+pub fn rt_costume_names(base: u32, count: u32, names: u32) {
+    provide { std.Unsafe, Heap } {
+        let node: u32 = fixed_alloc_inner(32u32)
+        if node == 0u32 { return }
+        let n: u64 = node.to_u64()
+        wr32(n, rd32(ctrl(C_COSTUMES)))
+        wr32(n + 4u64, base)
+        wr32(n + 8u64, count)
+        wr32(n + 12u64, names)
+        wr32(ctrl(C_COSTUMES), node)
+    }
+}
+
+@export("rt_costume")
+pub fn rt_costume(t32: u32, v: u64) {
+    provide { std.Unsafe, Heap } {
+        if t32 == 0u32 { return }
+        let t: u64 = t32.to_u64()
+        if is_num(v) {
+            set_costume_index(t, value_num(v) - 1.0)
+            return
+        }
+        let sv: u64 = if is_str(v) { v } else { string_value_inner(v) }
+        let ci: i32 = costume_name_index(t, sv)
+        if ci >= 0 {
+            set_costume_index(t, ci.to_f64())
+        } else if is_str(v) && exact_ascii_word(str_ptr(v), "next costume") {
+            set_costume_index(t, rd32(t + 96u64).to_f64() + 1.0)
+        } else if is_str(v) && exact_ascii_word(str_ptr(v), "previous costume") {
+            set_costume_index(t, rd32(t + 96u64).to_f64() - 1.0)
+        } else {
+            let n: f64 = value_num_nan(v)
+            if n == n && !is_whitespace_string_value(v) { set_costume_index(t, n - 1.0) }
+        }
+    }
+}
+
+@export("rt_costume_index")
+pub fn rt_costume_index(t32: u32, index: f64) {
+    provide { std.Unsafe, Heap } {
+        if t32 != 0u32 { set_costume_index(t32.to_u64(), index) }
+    }
+}
+
+@export("rt_effect_set")
+pub fn rt_effect_set(t32: u32, effect: u32, value: f64) {
+    provide { std.Unsafe, Heap } {
+        if t32 != 0u32 && effect < 7u32 {
+            wrf64(t32.to_u64() + 40u64 + effect.to_u64() * 8u64, value)
+            wr32(t32.to_u64() + 196u64, 1u32)
+        }
+    }
+}
+
+@export("rt_effect_change")
+pub fn rt_effect_change(t32: u32, effect: u32, value: f64) {
+    provide { std.Unsafe, Heap } {
+        if t32 != 0u32 && effect < 7u32 {
+            let a: u64 = t32.to_u64() + 40u64 + effect.to_u64() * 8u64
+            wrf64(a, rdf64(a) + value)
+            wr32(t32.to_u64() + 196u64, 1u32)
+        }
+    }
+}
+
+@export("rt_effects_clear")
+pub fn rt_effects_clear(t32: u32) {
+    provide { std.Unsafe, Heap } {
+        if t32 != 0u32 {
+            for i in 0..7u64 { wrf64(t32.to_u64() + 40u64 + i * 8u64, 0.0) }
+            wr32(t32.to_u64() + 196u64, 1u32)
+        }
+    }
+}
+
+@export("rt_show")
+pub fn rt_show(t32: u32, visible: u32) {
+    provide { std.Unsafe, Heap } {
+        if t32 != 0u32 && rd32(t32.to_u64() + 124u64) == 0u32 {
+            wr32(t32.to_u64() + 100u64, if visible == 0u32 { 0u32 } else { 1u32 })
+            wr32(t32.to_u64() + 196u64, 1u32)
+        }
+    }
+}
+
+@export("rt_rotation_style")
+pub fn rt_rotation_style(t32: u32, style: u32) {
+    provide { std.Unsafe, Heap } {
+        if t32 != 0u32 && style <= 2u32 {
+            wr32(t32.to_u64() + 108u64, style)
+            target_invalidate(t32.to_u64())
+        }
+    }
+}
+
+@export("rt_bounce")
+pub fn rt_bounce(t32: u32) {
+    provide { std.Unsafe, Heap } {
+        if t32 == 0u32 { return }
+        let t: u64 = t32.to_u64()
+        if !target_compute_cache(t) { return }
+        let x: f64 = rdf64(t)
+        let y: f64 = rdf64(t + 8u64)
+        let cx: f64 = rdf64(t + 208u64)
+        let cy: f64 = rdf64(t + 216u64)
+        let hx: f64 = rdf64(t + 224u64)
+        let hy: f64 = rdf64(t + 232u64)
+        let left: f64 = x + cx - hx
+        let right: f64 = x + cx + hx
+        let top: f64 = y + cy + hy
+        let bottom: f64 = y + cy - hy
+        let sw: f64 = rdf64(IO + 32u64)
+        let sh: f64 = rdf64(IO + 40u64)
+        let dl: f64 = std.num.max(0.0, sw / 2.0 + left)
+        let dt: f64 = std.num.max(0.0, sh / 2.0 - top)
+        let dr: f64 = std.num.max(0.0, sw / 2.0 - right)
+        let db: f64 = std.num.max(0.0, sh / 2.0 + bottom)
+        let edge: u32 = 0u32
+        let mind: f64 = std.f64.INFINITY
+        if dl < mind { mind = dl; edge = 0u32 }
+        if dt < mind { mind = dt; edge = 1u32 }
+        if dr < mind { mind = dr; edge = 2u32 }
+        if db < mind { mind = db; edge = 3u32 }
+        if mind > 0.0 { return }
+        let radians: f64 = (90.0 - rdf64(t + 16u64)) * std.f64.PI / 180.0
+        let dx: f64 = std.f64.cos(radians)
+        let dy: f64 = -std.f64.sin(radians)
+        if edge == 0u32 { dx = std.num.max(0.2, std.f64.abs(dx)) }
+        if edge == 1u32 { dy = std.num.max(0.2, std.f64.abs(dy)) }
+        if edge == 2u32 { dx = 0.0 - std.num.max(0.2, std.f64.abs(dx)) }
+        if edge == 3u32 { dy = 0.0 - std.num.max(0.2, std.f64.abs(dy)) }
+        dir_inner(t32, std.f64.atan2(dy, dx) * 180.0 / std.f64.PI + 90.0)
+        fenced_position(t, rdf64(t), rdf64(t + 8u64))
+        target_goto_inner(t, rdf64(SCRATCH_NUM), rdf64(SCRATCH_NUM + 8u64))
+    }
+}
+
+// Garbage collection, only between frames. Roots are explicit byte ranges and list
+// headers; only string words inside them are followed and updated.
+priv fn gc_word(addr: u64, pages: u64, from: u8) needs { std.Unsafe, Heap } {
+    let v: u64 = rd64(addr)
+    if !is_str(v) { return }
+    let p: u64 = str_ptr(v)
+    if rd8(pages + (p >> 16u64)) != from { return }
+    if rd32(p + 4u64) == STR_FORWARD {
+        wr64(addr, TAG_STR | rd32(p).to_u64())
+        return
+    }
+    let len: u32 = rd32(p)
+    let dst: u32 = alloc_string(len)
+    let d: u64 = dst.to_u64()
+    copy_units(d + 16u64, str_data(p), len.to_u64())
+    wr32(d + 4u64, rd32(p + 4u64) & 255u32)
+    wrf64(d + 8u64, rdf64(p + 8u64))
+    wr32(p, dst)
+    wr32(p + 4u64, STR_FORWARD)
+    wr64(addr, TAG_STR | d)
+}
+
+priv fn gc_range(addr: u64, words: u64, pages: u64, from: u8) needs { std.Unsafe, Heap } {
+    for i in 0..words { gc_word(addr + i * 8u64, pages, from) }
+}
+
+priv fn gc_collect() needs { std.Unsafe, Heap } {
+    let pages: u64 = rd32(ctrl(C_PAGES)).to_u64()
+    let space: u32 = rd32(ctrl(C_STR_SPACE))
+    let from: u8 = space.to_u8() + 1u8
+    zero_bytes(rd32(ctrl(C_SPELLED)).to_u64(), 32768u64)
+    let old: u32 = rd32(ctrl(C_CHUNKS))
+    wr32(ctrl(C_STR_SPACE), 1u32 - space)
+    wr32(ctrl(C_CHUNKS), 0u32)
+    wr32(ctrl(C_STR_BUMP), 0u32)
+    wr32(ctrl(C_STR_END), 0u32)
+    wr64(ctrl(C_ALLOCATED), 0u64)
+
+    let node: u64 = rd32(ctrl(C_ROOTS)).to_u64()
+    while node != 0u64 {
+        gc_range(rd32(node + 4u64).to_u64(), rd32(node + 8u64).to_u64() / 8u64, pages, from)
+        node = rd32(node).to_u64()
+    }
+    let lnode: u64 = rd32(ctrl(C_LISTROOTS)).to_u64()
+    while lnode != 0u64 {
+        let l: u64 = rd32(lnode + 4u64).to_u64()
+        // ALLNUM lists hold no strings at all.
+        if (list_flags(l) & ALLNUM) == 0u32 { gc_range(list_data(l), list_len(l).to_u64(), pages, from) }
+        lnode = rd32(lnode).to_u64()
+    }
+
+    let c: u64 = old.to_u64()
+    while c != 0u64 {
+        let next: u32 = rd32(c)
+        wr32(c, rd32(ctrl(C_FREE_CHUNKS)))
+        wr32(ctrl(C_FREE_CHUNKS), c.to_u32())
+        c = next.to_u64()
+    }
+    // Next collection after twice the live amount, so its cost stays proportional.
+    let live: u64 = rd64(ctrl(C_ALLOCATED))
+    wr64(ctrl(C_THRESHOLD), live + (if live * 2u64 > GC_MIN { live * 2u64 } else { GC_MIN }))
+}
+
+priv fn root_add_inner(ptr: u32, bytes: u32) needs { std.Unsafe, Heap } {
+    if ptr == 0u32 || bytes == 0u32 { return }
+    let node: u64 = rd32(ctrl(C_ROOTS)).to_u64()
+    while node != 0u64 {
+        if rd32(node + 4u64) == ptr {
+            wr32(node + 8u64, bytes)
+            return
+        }
+        node = rd32(node).to_u64()
+    }
+    let n: u32 = fixed_alloc_inner(24u32)
+    if n == 0u32 { return }
+    let a: u64 = n.to_u64()
+    wr32(a, rd32(ctrl(C_ROOTS)))
+    wr32(a + 4u64, ptr)
+    wr32(a + 8u64, bytes)
+    wr32(ctrl(C_ROOTS), n)
+}
+
+priv fn root_remove_inner(ptr: u32) needs { std.Unsafe, Heap } {
+    let prev: u64 = 0u64
+    let node: u64 = rd32(ctrl(C_ROOTS)).to_u64()
+    while node != 0u64 {
+        if rd32(node + 4u64) == ptr {
+            let next: u32 = rd32(node)
+            if prev == 0u64 { wr32(ctrl(C_ROOTS), next) } else { wr32(prev, next) }
+            fixed_free_inner(node.to_u32())
+            return
+        }
+        prev = node
+        node = rd32(node).to_u64()
+    }
+}
+
+@export("rt_root_add")
+pub fn rt_root_add(ptr: u32, bytes: u32) {
+    provide { std.Unsafe, Heap } {
+        root_add_inner(ptr, bytes)
+    }
+}
+
+@export("rt_root_remove")
+pub fn rt_root_remove(ptr: u32) {
+    provide { std.Unsafe, Heap } {
+        root_remove_inner(ptr)
+    }
+}
+
+@export("rt_list_root")
+pub fn rt_list_root(l: u32) {
+    provide { std.Unsafe, Heap } {
+        if l == 0u32 { return }
+        let node: u64 = rd32(ctrl(C_LISTROOTS)).to_u64()
+        while node != 0u64 {
+            if rd32(node + 4u64) == l { return }
+            node = rd32(node).to_u64()
+        }
+        let n: u32 = fixed_alloc_inner(16u32)
+        if n == 0u32 { return }
+        let a: u64 = n.to_u64()
+        wr32(a, rd32(ctrl(C_LISTROOTS)))
+        wr32(a + 4u64, l)
+        wr32(ctrl(C_LISTROOTS), n)
+    }
+}
+
+@export("rt_list_unroot")
+pub fn rt_list_unroot(l: u32) {
+    provide { std.Unsafe, Heap } {
+        let prev: u64 = 0u64
+        let node: u64 = rd32(ctrl(C_LISTROOTS)).to_u64()
+        while node != 0u64 {
+            if rd32(node + 4u64) == l {
+                let next: u32 = rd32(node)
+                if prev == 0u64 { wr32(ctrl(C_LISTROOTS), next) } else { wr32(prev, next) }
+                fixed_free_inner(node.to_u32())
+                return
+            }
+            prev = node
+            node = rd32(node).to_u64()
+        }
+    }
+}
+
+@export("rt_gc_maybe")
+pub fn rt_gc_maybe() {
+    provide { std.Unsafe, Heap } {
+        if rd64(ctrl(C_ALLOCATED)) > rd64(ctrl(C_THRESHOLD)) { gc_collect() }
+    }
+}
+
+@export("rt_alloc")
+pub fn rt_alloc(bytes: u32) -> u32 {
+    provide { std.Unsafe, Heap } {
+        fixed_alloc_inner(bytes)
+    }
+}
+
+@export("rt_free")
+pub fn rt_free(ptr: u32) {
+    provide { std.Unsafe, Heap } {
+        fixed_free_inner(ptr)
+    }
+}
+
+@export("rt_init")
+pub fn rt_init() {
+    provide { std.Unsafe, Heap } {
+        if rd32(ctrl(C_INIT)) == 0x51ac_1234u32 { return }
+        zero_bytes(CTRL, 256u64)
+        wr32(ctrl(C_INIT), 0x51ac_1234u32)
+        zero_bytes(CLASSES, 512u64)
+        wr64(ctrl(C_THRESHOLD), GC_MIN)
+        let pages: u64 = grab(65536u64, 16u32)
+        zero_bytes(pages, 65536u64)
+        wr32(ctrl(C_PAGES), pages.to_u32())
+        let ones: u64 = grab(8192u64, 16u32)
+        zero_bytes(ones, 8192u64)
+        for i in 0u64..256u64 {
+            wr32(ones + i * 32u64, 1u32)
+            wr16(ones + i * 32u64 + 16u64, i.to_u16())
+        }
+        wr32(ctrl(C_ONES), ones.to_u32())
+        let spelled: u64 = grab(32768u64, 16u32)
+        zero_bytes(spelled, 32768u64)
+        wr32(ctrl(C_SPELLED), spelled.to_u32())
+        let colors: u64 = grab(262144u64, 16u32)
+        zero_bytes(colors, 262144u64)
+        wr32(ctrl(C_COLORS), colors.to_u32())
+        wr64(ctrl(C_RNG), 0x243f_6a88_85a3_08d3u64)
+
+        zero_bytes(IO, 512u64)
+        wrf64(IO + 32u64, 480.0)
+        wrf64(IO + 40u64, 360.0)
+        wr32(IO + 48u64, 1u32)
+        wr32(IO + 52u64, 1u32)
+
+        zero_bytes(CMD, 64u64)
+        wr32(CMD + 40u64, 0xffff_ffffu32)
+
+        let empty: u32 = fixed_string_constant("")
+        let t: u32 = fixed_string_constant("true")
+        let f: u32 = fixed_string_constant("false")
+        if empty != 0u32 {
+            wr32(empty.to_u64() + 4u64, 1u32)
+            wrf64(empty.to_u64() + 8u64, 0.0)
+        }
+        wr32(ctrl(C_EMPTY), empty)
+        wr32(ctrl(C_TRUE), t)
+        wr32(ctrl(C_FALSE), f)
+        root_add_inner((IO + 64u64).to_u32(), 16u32)
+    }
+}
+
+// cdylib root: references every export so dead-stripping keeps the runtime ABI.
+@export("rt_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 123456789u32 {
+        rt_init()
+        let p = rt_alloc(16u32)
+        rt_free(p)
+        let _ = rt_io()
+        let _ = rt_cmd()
+        rt_cmd_reset()
+        rt_cmd_grow(0u32)
+        let _ = rt_metrics(0u32)
+        let sv = rt_str(0u32)
+        let _ = rt_num(sv)
+        let _ = rt_num_nan(sv)
+        let _ = rt_bool(sv)
+        let _ = rt_string(sv)
+        let _ = rt_eq(sv, sv)
+        let _ = rt_lt(sv, sv)
+        let _ = rt_gt(sv, sv)
+        let _ = rt_join(sv, sv)
+        let _ = rt_letter(1.0, sv)
+        let _ = rt_eq_join(sv, sv, sv)
+        let _ = rt_canon(sv)
+        let _ = rt_letter_is(1.0, sv, 0u32)
+        let _ = rt_length(sv)
+        let _ = rt_contains(sv, sv)
+        let _ = rt_mod(1.0, 1.0)
+        let _ = rt_round(1.0)
+        let _ = rt_sin(1.0)
+        let _ = rt_cos(1.0)
+        let _ = rt_tan(1.0)
+        let _ = rt_random(0.5, sv, sv)
+        rt_list_grow(0u32, 0u32)
+        let _ = rt_list_get(0u32, sv)
+        rt_list_push(0u32, sv)
+        rt_list_insert(0u32, sv, sv)
+        rt_list_replace(0u32, sv, sv)
+        rt_list_delete(0u32, sv)
+        rt_list_clear(0u32)
+        let _ = rt_list_find(0u32, sv)
+        let _ = rt_list_has(0u32, sv)
+        let _ = rt_list_string(0u32)
+        rt_list_copy(0u32, 0u32)
+        rt_goto(0u32, 0.0, 0.0)
+        rt_set_x(0u32, 0.0)
+        rt_set_y(0u32, 0.0)
+        rt_dir(0u32, 90.0)
+        rt_size(0u32, 100.0)
+        rt_costume(0u32, sv)
+        rt_costume_index(0u32, 0.0)
+        rt_effect_set(0u32, 0u32, 0.0)
+        rt_effect_change(0u32, 0u32, 0.0)
+        rt_effects_clear(0u32)
+        rt_show(0u32, 1u32)
+        rt_rotation_style(0u32, 0u32)
+        rt_move(0u32, 0.0)
+        rt_bounce(0u32)
+        rt_pen_clear()
+        rt_pen_down(0u32)
+        rt_pen_up(0u32)
+        rt_pen_size(0u32, 1.0)
+        rt_pen_size_change(0u32, 1.0)
+        rt_pen_color(0u32, sv)
+        rt_pen_param(0u32, 0u32, 0.0)
+        rt_pen_param_change(0u32, 0u32, 0.0)
+        rt_pen_stamp(0u32)
+        rt_costume_names(0u32, 0u32, 0u32)
+        rt_root_add(0u32, 0u32)
+        rt_root_remove(0u32)
+        rt_list_root(0u32)
+        rt_list_unroot(0u32)
+        rt_gc_maybe()
+    }
+    0u32
+}
