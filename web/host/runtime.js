@@ -2,6 +2,7 @@ import Values from './values.js';
 import HostTarget, {TargetOffset} from './targets.js';
 import Scheduler from './scheduler.js';
 import Input from './input.js';
+import Extensions from './extensions.js';
 
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
@@ -62,6 +63,7 @@ export class HostRuntime {
         this.projectTimerStart = this.dateNow();
         this.currentMSecs = this.projectTimerStart;
 
+        this.extensions = new Extensions(this);
         this.edgeAddresses = (info.edges || []).map(addr => addr >>> 0);
         this.scripts = (info.scripts || []).map((script, index) => Object.assign({}, script, {
             index,
@@ -558,7 +560,10 @@ export class HostRuntime {
         if (Object.prototype.hasOwnProperty.call(handle, 'sleepUntil')) {
             const first = handle.first;
             handle.first = false;
+            // A rest is looked at again within the frame: one of no length ends there.
+            if (first && handle.rest) return 1;
             if (first || this.dateNow() < handle.sleepUntil) return 2;
+            handle.endedAt = this.currentMSecs;
             this.handles.delete(id | 0);
             return 0;
         }
@@ -615,6 +620,14 @@ export class HostRuntime {
         } else if (this.onAsk) {
             this.onAsk(ask.question);
         }
+    }
+
+    /** Where a "go to" menu leads, or null. */
+    placeOf (name) {
+        if (name === '_mouse_') return [this.input.mouseX, this.input.mouseY];
+        if (name === '_random_') return [Math.round(this.stageWidth * (this.random() - 0.5)), Math.round(this.stageHeight * (this.random() - 0.5))];
+        const other = this.getSpriteTargetByName(name);
+        return other ? [other.x, other.y] : null;
     }
 
     enqueueAsk (target, question) {

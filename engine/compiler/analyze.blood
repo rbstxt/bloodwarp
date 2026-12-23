@@ -465,7 +465,7 @@ fn flags(mut c: C) {
             }
             .Lt | .Gt | .Eq | .And | .Or => { p = c.imp[n.a] || c.imp[n.b] }
             .Not => { p = c.imp[n.a] }
-            .Join | .Letter | .Contains | .ColorTouch | .Of | .StrLen | .Touching | .TouchColor | .Dist | .Has | .Find | .Contents | .Current | .Days | .Loud | .UserId | .LastKey => { p = true }
+            .Join | .Letter | .Contains | .ColorTouch | .Of | .Ext | .StrLen | .Touching | .TouchColor | .Dist | .Has | .Find | .Contents | .Current | .Days | .Loud | .UserId | .LastKey => { p = true }
             .Key => { p = !(c.ns[n.a].op is .Str | .Num) }
             .Random | .Call => {
                 p = true
@@ -505,6 +505,7 @@ fn yields(mut c: C, head: u64, warp: bool, me: u64) -> bool {
                 y = a || !warp
             }
             .Wait | .WaitUntil | .BroadcastWait | .Ask | .SoundWait | .SayFor | .Glide | .BackdropWait | .Edge | .SoundEffect | .Vol => { y = true }
+            .Ext => { y = s.a >= 16 }
             .Call => {
                 let q = c.args[s.a]
                 y = c.ps[q].y || (!warp && q == me)
@@ -915,6 +916,10 @@ fn expr_ty(mut c: C, i: u64, state: Vec<u32>) -> u32 {
             let _ = expr_ty(mut c, n.b, state)
             t = of_ty(mut c, n)
         }
+        .Ext => {
+            let _ = expr_ty(mut c, n.a, state)
+            let _ = expr_ty(mut c, n.b, state)
+        }
         .Call => {
             let k = n.a
             let p = c.args[k]
@@ -982,6 +987,7 @@ fn stmt_yields(c: C, i: u64, warp: bool, cur: u64) -> bool {
         .Repeat | .Forever | .While | .For => { !warp }
         .Until => { !warp || s.c == 1u64 }
         .Wait | .WaitUntil | .BroadcastWait | .Ask | .SoundWait | .SayFor | .Glide | .BackdropWait | .Edge | .SoundEffect | .Vol => { true }
+        .Ext => { s.a >= 16 }
         .Call => {
             if warp || cur == NONE { return false }
             let callee = c.args[s.a]
@@ -1057,6 +1063,10 @@ fn analyze_stmt(mut c: C, i: u64, mut state: Vec<u32>, mut exits: Vec<Vec<u32>>,
         }
         .Glide => {
             let _ = expr_ty(mut c, s.a, state)
+            let _ = expr_ty(mut c, s.b, state)
+            let _ = expr_ty(mut c, s.c, state)
+        }
+        .Ext => {
             let _ = expr_ty(mut c, s.b, state)
             let _ = expr_ty(mut c, s.c, state)
         }

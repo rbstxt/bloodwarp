@@ -15,7 +15,7 @@ pub enum Op {
     Add, Sub, Mul, Div, Mod, Round, Abs, Floor, Ceil, Sqrt, Sin, Cos, Tan, Asin, Acos, Atan, Ln, Log, Exp, Pow10,
     Lt, Gt, Eq, And, Or, Not, True, Join, Letter, StrLen, Contains, Random,
     X, Y, Dir, Size, CosNum, CosName, BackNum, BackName, Timer, MouseX, MouseY, MouseDown, Key, Answer, User, Days, Current,
-    Touching, TouchColor, ColorTouch, Dist, Of, Loud, Volume, LastKey, Online, UserId, Call, Tmp
+    Touching, TouchColor, ColorTouch, Dist, Of, Loud, Volume, LastKey, Online, UserId, Ext, Call, Tmp
 }
 
 /// 値の種類のビット: 1 有限 2 無限 4 NaN 8 空文字 16 その他の文字列 32 真偽値
@@ -28,7 +28,7 @@ pub enum Sp {
     Goto, Move, Dir, Bounce, RotStyle, GotoMenu, Towards, Glide, Costume, NextCostume, Backdrop, BackdropWait, Effect, EffectAdd, EffectsClear,
     Size, SizeAdd, Show, Hide, Layer, Say, SayFor, Clone, DeleteClone, Broadcast, BroadcastWait, TimerReset, Ask, Drag,
     PenClear, PenDown, PenUp, PenStamp, PenSize, PenSizeAdd, PenColor, PenParam, PenParamAdd,
-    Sound, SoundWait, SoundStop, SoundEffect, SoundEffectsClear, Vol, Monitor, Call, Return, Edge
+    Sound, SoundWait, SoundStop, SoundEffect, SoundEffectsClear, Vol, Monitor, Ext, Call, Return, Edge
 }
 
 /// 文。y: 実行を中断しうるか。nx: 次の文(0で終わり)

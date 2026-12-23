@@ -150,21 +150,8 @@ export function createHostImports (runtime) {
         goto: (ptr, value) => {
             const t = target(ptr);
             if (!t) return;
-            const name = str(value);
-            let x, y;
-            if (name === '_mouse_') {
-                x = runtime.input.mouseX;
-                y = runtime.input.mouseY;
-            } else if (name === '_random_') {
-                x = Math.round(runtime.stageWidth * (runtime.random() - 0.5));
-                y = Math.round(runtime.stageHeight * (runtime.random() - 0.5));
-            } else {
-                const other = runtime.getSpriteTargetByName(name);
-                if (!other) return;
-                x = other.x;
-                y = other.y;
-            }
-            rt.rt_goto(t.ptr, x, y);
+            const place = runtime.placeOf(str(value));
+            if (place) rt.rt_goto(t.ptr, place[0], place[1]);
         },
 
         towards: (ptr, value) => {
@@ -340,7 +327,9 @@ export function createHostImports (runtime) {
         last_key: () => V.allocateString(runtime.input.lastKeyPressed || ''),
         loudness: () => runtime.audio ? runtime.audio.getLoudness() : -1,
         online: () => runtime.env.online() ? 1 : 0,
-        user_id: () => V.allocateString(runtime.env.userId ? runtime.env.userId() : '')
+        user_id: () => V.allocateString(runtime.env.userId ? runtime.env.userId() : ''),
+        ext: (ptr, kind, a, b) => runtime.extensions.value(ptr, kind, a, b),
+        ext_do: (ptr, kind, a, b) => runtime.extensions.run(ptr, kind, a, b)
     };
 }
 

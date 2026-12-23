@@ -265,6 +265,10 @@ pub fn walk(c: C, head: u64, mut m: Vec<u64>) {
                 see(c, s.b, mut m)
                 see(c, s.c, mut m)
             }
+            .Ext => {
+                see(c, s.b, mut m)
+                see(c, s.c, mut m)
+            }
             .SayFor => {
                 see(c, s.a, mut m)
                 see(c, s.c, mut m)
@@ -299,7 +303,7 @@ fn see(c: C, i: u64, mut m: Vec<u64>) {
         }
         .Has | .Find => see(c, n.b, mut m),
         .Call => see_call(c, n.a, mut m),
-        .Add | .Sub | .Mul | .Div | .Mod | .Lt | .Gt | .Eq | .And | .Or | .Join | .Letter | .Contains | .ColorTouch | .Of | .Random => {
+        .Add | .Sub | .Mul | .Div | .Mod | .Lt | .Gt | .Eq | .And | .Or | .Join | .Letter | .Contains | .ColorTouch | .Of | .Ext | .Random => {
             see(c, n.a, mut m)
             see(c, n.b, mut m)
         }

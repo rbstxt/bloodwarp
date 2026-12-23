@@ -756,6 +756,13 @@ pub fn val(mut c: C, i: u64) {
         }
         .LastKey => c.call_(H_LAST_KEY),
         .UserId => c.call_(H_USER_ID),
+        .Ext => {
+            c.get_(0)
+            c.i32(n.c.to_i64())
+            val(mut c, n.a)
+            val(mut c, n.b)
+            c.call_(H_EXT)
+        }
         .Of => {
             flush_kept(mut c)
             val(mut c, n.a)
@@ -1076,7 +1083,7 @@ fn has_call(c: C, i: u64) -> bool {
     let n = c.ns[i]
     if n.op == Op.Call { return true }
     if n.op is .Get | .Has | .Find { return has_call(c, n.b) }
-    if n.op == Op.Random || is_binary(n.op) || (n.op is .Lt | .Gt | .Eq | .And | .Or | .Join | .Letter | .Contains | .ColorTouch | .Of) { return has_call(c, n.a) || has_call(c, n.b) }
+    if n.op == Op.Random || is_binary(n.op) || (n.op is .Lt | .Gt | .Eq | .And | .Or | .Join | .Letter | .Contains | .ColorTouch | .Of | .Ext) { return has_call(c, n.a) || has_call(c, n.b) }
     if is_arith(n.op) || (n.op is .Not | .StrLen | .Key | .Touching | .TouchColor | .Dist) { return has_call(c, n.a) }
     false
 }
@@ -1104,7 +1111,7 @@ fn pre(mut c: C, i: u64) {
             return
         }
     }
-    if n.op == Op.Random || is_binary(n.op) || (n.op is .Lt | .Gt | .Eq | .Join | .Letter | .Contains | .ColorTouch | .Of) {
+    if n.op == Op.Random || is_binary(n.op) || (n.op is .Lt | .Gt | .Eq | .Join | .Letter | .Contains | .ColorTouch | .Of | .Ext) {
         if calls && has_call(c, n.b) && !(c.ns[n.a].op is .Num | .Str) { spill(mut c, n.a) } else { lift(mut c, n.a) }
         lift(mut c, n.b)
         return

@@ -143,6 +143,7 @@ export class HostTarget {
         clone.infoIndex = this.infoIndex;
         clone.edgeActivatedHatValues = Object.assign(Object.create(null), this.edgeActivatedHatValues);
         clone.soundEffects = Object.assign({}, this.soundEffects);
+        if (this.extensionState) clone.extensionState = Object.assign({}, this.extensionState);
         clone.setI32(TargetOffset.cloneId, nextCloneId++);
         clone.setI32(TargetOffset.isStage, 0);
 

@@ -265,7 +265,7 @@ export class HostAudio {
     }
 
     updateTarget (target) {
-        for (const player of this.players) if (player.target === target) this.applyEffects(player);
+        for (const player of this.players) if (player.target === target && !player.fixed) this.applyEffects(player);
     }
 
     clearEffects (target) {

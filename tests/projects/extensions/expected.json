@@ -1,0 +1,36 @@
+{
+  "frames": 60,
+  "state": [
+    {
+      "name": "Stage",
+      "clone": false,
+      "x": 0,
+      "y": 0,
+      "vars": [],
+      "lists": []
+    },
+    {
+      "name": "A",
+      "clone": false,
+      "x": 0,
+      "y": 0,
+      "vars": [
+        [
+          "log",
+          "60 240 20 500 0.235 0.235 0.336 0.336 0.505 0.707 50 -30 0.707 50 -30 0.707 0 0 "
+        ]
+      ],
+      "lists": []
+    },
+    {
+      "name": "Other",
+      "clone": false,
+      "x": 50,
+      "y": -30,
+      "vars": [],
+      "lists": []
+    }
+  ],
+  "capturedWith": "TurboWarp pinned tools/ref",
+  "seed": 1
+}

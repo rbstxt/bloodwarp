@@ -55,7 +55,7 @@ for (const name of cases) {
   if (opt.capture) {
     if (engine !== 'tw') throw new Error('expected values may only be captured with --engine tw');
     writeFileSync(root + name + '/expected.json', JSON.stringify({ frames: r.frames, state: r.encodedState, capturedWith: 'TurboWarp pinned tools/ref', seed: +(opt.seed ?? JSON.parse(readFileSync(root + name + '/test.json', 'utf8')).seed ?? 1) }, null, 2));
-    console.log(`${name}\tCAPTURED${r.errors.length ? ' (errors!)' : ''}`);
+    console.log(`${name}\tCAPTURED${r.errors.length ? ` (errors!) ${r.errors.join(' | ').slice(0, 300)}` : ''}`);
     if (r.errors.length) failures++;
     continue;
   }

@@ -23,6 +23,7 @@ const fontName = file => basename(file, '.woff2').split('-').map(word => word[0]
 const define = {
     BW_RT: JSON.stringify(publish(root + 'dist/rt.wasm')),
     BW_BWC: JSON.stringify(publish(root + 'dist/bwc.wasm')),
+    BW_MUSIC: JSON.stringify(publish(root + 'web/host/music.pack')),
     BW_FONTS: JSON.stringify(Object.fromEntries(readdirSync(fontDir).map(file => [fontName(file), publish(fontDir + file)])))
 };
 const bundle = async (entry, format) => (await build({

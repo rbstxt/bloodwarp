@@ -645,6 +645,14 @@ fn one_stmt(mut c: C, i: u64) {
             numx(mut c, s.b)
             c.call_(if s.op == Sp.PenParam { RT_PEN_PARAM } else { RT_PEN_PARAM_CHANGE })
         }
+        .Ext => {
+            c.get_(0)
+            c.i32(s.a.to_i64())
+            val(mut c, s.b)
+            val(mut c, s.c)
+            c.call_(H_EXT_DO)
+            if s.a < 16 { c.b(0x1A) } else if s.a == 20 { wait_promise(mut c) } else { wait_handle(mut c) }
+        }
         .Sound | .SoundWait => {
             c.get_(0)
             val(mut c, s.a)

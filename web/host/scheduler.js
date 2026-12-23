@@ -72,6 +72,9 @@ export class Scheduler {
 
     static get WARP_TIME () { return 500; }
 
+    /** False where the time is made up, for comparing. */
+    get inRealTime () { return this.timer.timeElapsed === StepTimer.prototype.timeElapsed; }
+
     threadDone (thread) {
         return thread.status === STATUS_DONE || thread.isKilled;
     }
@@ -264,7 +267,7 @@ export class Scheduler {
         runtime.updateCurrentMSecs();
         this.timer.start();
         // Measurements that count the passes replace timeElapsed.
-        const until = this.timer.timeElapsed === StepTimer.prototype.timeElapsed && !runtime.turboMode ? this.timer.startTime + WORK_TIME : 0;
+        const until = this.inRealTime && !runtime.turboMode ? this.timer.startTime + WORK_TIME : 0;
         let numActiveThreads = Infinity;
         let ranFirstTick = false;
         let doneThreads = null;

@@ -164,6 +164,29 @@ fn param(mut c: C, name: R) -> u64 {
     NONE
 }
 
+/// 拡張機能のブロック。番号はweb/host/extensions.jsと合わせる。16以上の文は終わるまで待つ
+fn ext_stmt(mut c: C, b: u64, o: R) -> u64 {
+    let names: Vec<str> = ["music_setTempo", "music_changeTempo", "music_setInstrument", "music_midiSetInstrument",
+        "pen_setPenHueToNumber", "pen_changePenHueBy", "pen_setPenShadeToNumber", "pen_changePenShadeBy",
+        "text2speech_setVoice", "text2speech_setLanguage",
+        "music_playDrumForBeats", "music_midiPlayDrumForBeats", "music_playNoteForBeats", "music_restForBeats", "text2speech_speakAndWait"]
+    let keys: Vec<str> = ["TEMPO", "TEMPO", "INSTRUMENT", "INSTRUMENT", "HUE", "HUE", "SHADE", "SHADE", "VOICE", "LANGUAGE", "DRUM", "DRUM", "NOTE", "BEATS", "WORDS"]
+    for i in 0..names.len() {
+        if eqs(c, o, names[i]) {
+            let x = exk(mut c, b, keys[i])
+            let y = if i >= 10 && i < 13 { ex(mut c, b, "BEATS") } else { num(mut c, 0.0) }
+            return stmt(mut c, .Ext, if i < 10 { i } else { i + 6 }, x, y)
+        }
+    }
+    NONE
+}
+
+fn ext(mut c: C, kind: u64, a: u64, b: u64) -> u64 {
+    let i = node(mut c, .Ext, 63, a, b)
+    c.ns[i].c = kind
+    i
+}
+
 fn expr(mut c: C, b: u64, keep: bool) -> u64 {
     let o = c.r(c.get(b, "opcode"))
     let q = c.src[o.s]
@@ -279,6 +302,14 @@ fn expr(mut c: C, b: u64, keep: bool) -> u64 {
         let k = call(mut c, b)
         if k == NONE { return num(mut c, 0.0) }
         return node(mut c, .Call, 63, k, 0)
+    }
+    if q == 'm' && eqs(c, o, "music_getTempo") {
+        let z = num(mut c, 0.0)
+        return ext(mut c, 32, z, z)
+    }
+    if q == 't' && eqs(c, o, "translate_getViewerLanguage") {
+        let z = num(mut c, 0.0)
+        return ext(mut c, 33, z, z)
     }
     // メニューなど、フィールド1つだけのブロック
     let f = c.get(b, "fields")
@@ -543,6 +574,16 @@ fn statement(mut c: C, b: u64) -> u64 {
             let y = ex(mut c, b, "Y")
             return stmt(mut c, .Glide, s, x, y)
         }
+        // 行き先は始めに1回だけ決まる。3つの値は左から順に求められ、最初の1つが行き先を調べる
+        if eqs(c, o, "motion_glideto") {
+            let to = ex(mut c, b, "TO")
+            let secs = ex(mut c, b, "SECS")
+            let z = num(mut c, 0.0)
+            let s = ext(mut c, 34, to, secs)
+            let x = ext(mut c, 35, z, z)
+            let y = ext(mut c, 36, z, z)
+            return stmt(mut c, .Glide, s, x, y)
+        }
     }
     if q == 'l' {
         if eqs(c, o, "looks_switchcostumeto") {
@@ -654,6 +695,8 @@ fn statement(mut c: C, b: u64) -> u64 {
             return stmt(mut c, if eqs(c, o, "pen_setPenColorParamTo") { Sp.PenParam } else { Sp.PenParamAdd }, which, x, 0)
         }
     }
+    let e = ext_stmt(mut c, b, o)
+    if e != NONE { return e }
     unsupported(mut c, b)
     0
 }
