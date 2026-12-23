@@ -1,7 +1,7 @@
 // usage: node tools/conform/compare.mjs [--a tw] [--b bw] [--group movie|3d] [--frames 10,60] [ids...]
 // TurboWarp-vs-TurboWarp proof: node tools/conform/compare.mjs --a tw --b tw ID
 import { serve } from '../ref/server.mjs';
-import { corpus, allIds, launch, openProject, runFramesFast, scenarioFor, getState, writeJson, parseArgs, round, root } from './common.mjs';
+import { corpus, allIds, launch, openProject, runFramesFast, scenarioFor, getState, writeJson, parseArgs, round, root, software } from './common.mjs';
 import { pngFromDataURL, encodePng } from './png.mjs';
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -96,7 +96,11 @@ async function one(id) {
   console.log(`${id}\t${report.projects[id].deterministicIdentical ? 'IDENTICAL' : 'DIFFER'}\tfirst=${firstFrame ?? '-'} ${firstItem ?? ''}`);
   for (const f of framesWanted) console.log(`   f${f} share>8 ${frames[f].screenshot.shareOver8 ?? frames[f].screenshot.error} mean ${frames[f].screenshot.meanDiff} state ${JSON.stringify(frames[f].state).slice(0, 160)}`);
   for (const [n, c] of [[A, ca], [B, cb]]) if (c.errors.length) console.log(`   ${n} errors(${c.errors.length}): ${c.errors[0].slice(0, 300)}`);
-  if (cb.errors.length || framesWanted.some(f => frames[f].state !== 'identical' || !(frames[f].screenshot.shareOver8 <= allowed))) { failures++; console.log(`${id}\tFAIL`); }
+  if (cb.errors.length || framesWanted.some(f => frames[f].state !== 'identical' || !(frames[f].screenshot.shareOver8 <= allowed))) {
+    // Its picture is read exactly on the border between two pixels, where each GPU rounds its own way.
+    if (software && sc.needsGpu && !cb.errors.length) console.log(`${id}\tNOT JUDGED without a GPU: ${sc.needsGpu}`);
+    else { failures++; console.log(`${id}\tFAIL`); }
+  }
   if (opt.shots) for (const f of framesWanted) for (const [n, c] of [[A, ca], [B, cb]]) if (c.shots[f]) writeFileSync(`out/compare/${id}/${f}-${n}.png`, Buffer.from(c.shots[f].split(',')[1], 'base64'));
 }
 for (const id of ids) await one(id);

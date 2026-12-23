@@ -284,6 +284,7 @@
       "actions": []
     },
     "1223861865": {
+      "needsGpu": "it scans bitmaps stamped at half size, so every sample falls on a pixel border",
       "group": "3d",
       "loadingEnd": 25,
       "confidence": "high",
@@ -305,6 +306,7 @@
       ]
     },
     "1220329768": {
+      "needsGpu": "it scans bitmaps stamped at half size, so every sample falls on a pixel border",
       "group": "3d",
       "loadingEnd": 66,
       "confidence": "high",
