@@ -70,9 +70,11 @@ Costume metrics table (address `rt_metrics(count)`, written by the host once cos
 +12 stamps ptr +16 stampCount +20 stampCap  stamp = 16 f32 (globalCostumeId, x, y, direction, size, rotationStyle, color, fisheye, whirl, pixelate, mosaic, brightness, ghost, 0, 0, 0) (raw Scratch effect values)
 +24 runs ptr  +28 runCount  +32 runCap      run   = 3 u32 (kind 0 line / 1 stamp, first, count), in draw order
 +36 cleared i32 (1: clear the pen layer before the runs)  +40 lastKind i32 (-1 none)
++44 anyDirty i32 (set along with any target's dirty)  +48 i32 (host: a thread was started or stopped)
++64 the same three buffers as at +0, holding the frame before
 ```
 
-`pen_clear` empties the buffer and sets `cleared`. The renderer consumes it once per frame (or before a colour readback), then calls `rt_cmd_reset()`.
+`pen_clear` empties the buffer and sets `cleared`. The renderer consumes it once per frame (or before a colour readback), then calls `rt_cmd_reset()`. That swaps the buffers with those of the frame before, so that `rt_pen_repeats()` can tell when a project wiped the pen layer and drew the same thing again; the renderer then leaves the layer alone.
 
 ## rt.wasm exports
 
@@ -85,8 +87,9 @@ Costume metrics table (address `rt_metrics(count)`, written by the host once cos
 - Text: `rt_join(v,v)->v`, `rt_letter(f64 index, v)->v`, `rt_length(v)->f64`, `rt_contains(v,v)->i32`.
 - Math: `rt_mod(f64,f64)`, `rt_round(f64)`, `rt_sin/cos/tan` (degrees, TurboWarp rounding). The other functions come from the browser's `Math` as `h.*`, so they match TurboWarp to the last bit. `rt_random(r f64 in [0,1), a v, b v) -> f64`.
 - Lists: `rt_list_get(l, idx v)->v`, `rt_list_push(l,v)`, `rt_list_insert(l,idx v,v)`, `rt_list_replace(l,idx v,v)`, `rt_list_delete(l,idx v)`, `rt_list_clear(l)`, `rt_list_find(l,v)->f64` (1-based, 0 = absent), `rt_list_has(l,v)->i32`, `rt_list_string(l)->v`, `rt_list_grow(l,minCap)`, `rt_list_copy(dst l, src l)`. Index values may be "last", "random", "all" exactly as in TurboWarp.
-- Targets: `rt_goto(T,x,y)`, `rt_set_x`, `rt_set_y`, `rt_dir(T,f64)`, `rt_size(T,f64)`, `rt_costume(T,v)`, `rt_costume_index(T,f64 0-based)`, `rt_effect_set(T,i32 effect,f64)`, `rt_effect_change`, `rt_effects_clear(T)`, `rt_show(T,i32)`, `rt_rotation_style(T,i32)`, `rt_move(T,f64 steps)`, `rt_bounce(T)` (the loader replaces it with `HostRuntime.bounce`, which measures the visible outline). Fencing, clamping and wrap rules as in `rendered-target.js` / `getFencedPositionOfDrawable`.
+- Targets: `rt_goto(T,x,y)`, `rt_set_x`, `rt_set_y`, `rt_dir(T,f64)`, `rt_size(T,f64)`, `rt_costume(T,v)`, `rt_costume_index(T,f64 0-based)`, `rt_effect_set(T,i32 effect,f64)`, `rt_effect_change`, `rt_effects_clear(T)`, `rt_show(T,i32)`, `rt_rotation_style(T,i32)`, `rt_move(T,f64 steps,f64 cos,f64 sin)` (of the angle, from the browser's `Math`), `rt_bounce(T)` (the loader replaces it with `HostRuntime.bounce`, which measures the visible outline). Fencing, clamping and wrap rules as in `rendered-target.js` / `getFencedPositionOfDrawable`.
 - Pen: `rt_pen_clear()`, `rt_pen_down(T)`, `rt_pen_up(T)`, `rt_pen_size(T,f64)`, `rt_pen_size_change`, `rt_pen_color(T,v)`, `rt_pen_param(T,i32 0 color 1 saturation 2 brightness 3 transparency,f64)`, `rt_pen_param_change`, `rt_pen_stamp(T)`. Moving with the pen down emits a line, as TurboWarp's pen extension does.
+- Colors: `rt_look()`, `rt_look_others`, `rt_look_keep`, `rt_saw(T,v,v,i32)->i32`. The host keeps the colors it saw behind a sprite in the `rt_look` block. `rt_saw` answers "touching color" from them (0 or 1) as long as nothing on the stage changed, and returns 2 when the host has to look.
 - Costume names for `rt_costume(T,v)`: `rt_costume_names(base i32, count i32, ptr to count values)`, called by the host per sprite.
 - GC: `rt_root_add(ptr,bytes)`, `rt_root_remove(ptr)`: 8-aligned ranges of words that may hold values. `rt_list_root(l)`, `rt_list_unroot(l)`. `rt_gc_maybe()` is called by the host between frames only; it may move strings and must update every rooted word.
 - Lists may start some way into their block (gap in the upper flag bits), so removing from the front does not move the rest.
@@ -99,9 +102,9 @@ All of these are callable from JS and from generated code. They must not trap on
 `bwc_alloc(n)->ptr`, `bwc_parse(ptr,len)->ctx` (UTF-8 project.json), `bwc_size(ctx)->bytes` of the static image, `bwc_emit(ctx, base)->res`. The host allocates `base = rt_alloc(size)`, copies the image there, instantiates the module.
 `res` = 8 u32: `wasm ptr,len, image ptr,len, info ptr,len, error ptr,len` (texts are UTF-8).
 
-The generated module imports `rt.*` (every rt export it needs, plus `rt.memory`) and `h.*` (below), and exports `run(func i32, T i32, frame i32) -> i32`.
+The generated module imports `rt.*` (every rt export it needs, plus `rt.memory`) and `h.*` (below), and exports `run(func i32, T i32, frame i32) -> i32` and `spin(func, T, frame, cmd i32, until f64) -> i32`. `spin` repeats `run` for a project's only thread until the picture changes, a thread starts or stops, or the time `until` is reached.
 
-Status returned by `run`: 0 finished, 1 yielded (runnable), 2 waiting (runnable, but does not count as active in the sequencer loop).
+Status returned by `run`: 0 finished, 1 yielded (runnable), 2 waiting (runnable, but does not count as active in the sequencer loop), 3 yielded where it had yielded before, having changed nothing and read nothing that could differ within the frame.
 A frame is `rt_alloc(frameSize)` bytes, zeroed: `+0 i32 state`, `+4 i32 child frame`, `+8 i32` private, 8-byte slots from `+16`. Generated code allocates, roots and frees children. The host roots the top frame, and when a thread stops early it walks the `+4` chain, calling `rt_root_remove` and `rt_free` on each. `"frame": 0` means the script never yields; pass 0.
 Retiring from nested calls unwinds inside the generated module; `run` just returns 0.
 
@@ -123,7 +126,7 @@ A sprite's variables and list headers sit in one block `[vars, vars+varsSize)`: 
 
 ## Scheduler (host)
 
-A port of `sequencer.js` `stepThreads` + `runtime.js` `_step`/`startHats` for compiled threads: same thread order, restart rules, `WORK_TIME`, `redrawRequested`, turbo, edge-activated hats, clone and stop semantics.
+A port of `sequencer.js` `stepThreads` + `runtime.js` `_step`/`startHats` for compiled threads: same thread order, restart rules, `WORK_TIME`, `redrawRequested`, turbo, edge-activated hats, clone and stop semantics. One difference that cannot be observed: scratch-vm repeats passes until 75% of the frame time is used up, even if every script is only waiting. When all of them return 3, the next pass would go the same way, so the frame ends there.
 
 ## Test page API
 
@@ -143,15 +146,23 @@ A port of `sequencer.js` `stepThreads` + `runtime.js` `_step`/`startHats` for co
 - When pictures cover the stage more than three times over, their opaque parts are first written to the depth buffer, so nothing is painted where it would be hidden. A part counts as opaque only after a second look half a pixel further (`proveSolid`), because seams between shapes can hide between two pixels.
 - Between loading and the green flag, idle time goes to the slow work (`prepareNext`): examining large drawings, and all page-sized versions of drawings that contain a photo.
 - Fully transparent stamps are skipped, and large ones are painted in pieces that leave out empty areas. Both must leave the picture unchanged.
-- A frame is drawn only when something changed: a target's `dirty`, a pen command, `requestRedraw`, or `renderer.stale`.
+- A frame is drawn only when something changed: a target's `dirty`, a pen command, `requestRedraw`, or `renderer.stale`. Even then nothing is drawn if every target looks as it did and the pen layer is the same; the browser keeps showing the last picture.
 - The player skips a step while the GPU has two frames left to finish, so the displayed FPS is what was really drawn.
+
+## Loading
+
+- `web/host/net.js` runs first, inside the HTML (`boot.js`). It starts the engine download, the project's title and token, the project, and each asset as soon as its name appears in the project data that is still arriving. Sounds wait until no picture does.
+- Projects are kept in the Cache API under the time Scratch says they last changed.
+- When nothing at all arrives for five seconds, whatever is still open is dropped and asked for again.
+- Pictures are opened (parsed, decoded) when first needed; `image-size.js` reads a bitmap's size from its header. If a frame needs a picture that is not open yet, `runtime.held` keeps the frame as it is until it is. Projects that measure outlines (`looksAtPictures`) open all pictures before they start.
+- Fonts are downloaded only for drawings that use them. The `AudioContext` is made after the start button is shown.
 
 ## Site
 
-`tools/site.mjs` gathers the published files in `out/site` and `wrangler deploy` publishes them. `worker/api.js` only passes on a project's title and token, since Scratch does not let other sites read them. `tools/serve.mjs` serves the same layout locally.
+`tools/site.mjs` bundles the scripts and gathers the published files in `out/site`, under names that contain a hash and may be cached for good, and `wrangler deploy` publishes them. `worker/api.js` only passes on a project's title and token, since Scratch does not let other sites read them. `tools/serve.mjs` serves the same layout locally.
 
 ## Building
 
 Blood 0.0.19 (`~/.blood/bin/blood`), a wasm-capable clang in `BLOOD_CC` and `wasm-ld` on PATH. `sh build.sh` builds every wasm into `dist/`.
 
-`tools/rtcc` stands in for clang when building the runtime. Blood saves and restores its arena around every exported function; the runtime never uses the arena and is called a million times a frame, so those wrappers are replaced by plain calls. The build fails if runtime code ever touches the arena.
+`tools/rtcc` stands in for clang when building the runtime. Blood saves and restores its arena around every exported function; the runtime never uses the arena and is called a million times a frame, so those wrappers are replaced by plain calls. The build fails if runtime code ever touches the arena. The check that a raw pointer is not 0 is dropped as well, and the runtime's functions are marked `@overflow(wrap)`: both would add a branch to every memory access.

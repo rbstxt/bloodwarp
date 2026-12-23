@@ -588,7 +588,7 @@ class Renderer {
         const runsPtr = v.u32[(ci + 6)];
         const runCount = v.u32[(ci + 7)];
         if (!this._penChanges(v, ci)) return;
-        this.penChanged = true;
+        this.penChanged = this.drew = true;
         this.forgetLook();
         this.costumes.nextPass();
         const gl = this.gl;
@@ -1095,6 +1095,7 @@ class Renderer {
         // The browser keeps showing the last picture as long as nothing is drawn.
         if (this._unchanged(this._memoryViews(memory), targetPtrs) && !this.stale && !this.penChanged) return;
         this.stale = this.penChanged = false;
+        this.drew = true;
         const gl = this.gl;
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         gl.viewport(0, 0, this.canvas.width, this.canvas.height);
@@ -1167,8 +1168,10 @@ class Renderer {
         return waiting.length >= 2;
     }
 
-    // Marks the end of a frame for isBehind.
+    // Marks the end of a frame for isBehind, if anything was drawn in it.
     submit () {
+        if (!this.drew) return;
+        this.drew = false;
         const gl = this.gl;
         this.fences.push(gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0));
         gl.flush();
