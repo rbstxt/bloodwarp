@@ -83,9 +83,9 @@ Costume metrics table (address `rt_metrics(count)`, written by the host once cos
 - Casts (TurboWarp `cast.js`/`jsexecute.js` semantics): `rt_num(v)->f64` (NaN→0), `rt_num_nan(v)->f64` (plain JS Number), `rt_bool(v)->i32`, `rt_string(v)->v`.
 - Compare: `rt_eq(v,v)->i32`, `rt_lt(v,v)`, `rt_gt(v,v)`.
 - Text: `rt_join(v,v)->v`, `rt_letter(f64 index, v)->v`, `rt_length(v)->f64`, `rt_contains(v,v)->i32`.
-- Math: `rt_mod(f64,f64)`, `rt_round(f64)`, `rt_sin/cos/tan` (degrees, TurboWarp rounding), `rt_asin/acos/atan` (degrees), `rt_ln/log/exp/pow10`, `rt_random(r f64 in [0,1), a v, b v) -> f64`.
+- Math: `rt_mod(f64,f64)`, `rt_round(f64)`, `rt_sin/cos/tan` (degrees, TurboWarp rounding). The other functions come from the browser's `Math` as `h.*`, so they match TurboWarp to the last bit. `rt_random(r f64 in [0,1), a v, b v) -> f64`.
 - Lists: `rt_list_get(l, idx v)->v`, `rt_list_push(l,v)`, `rt_list_insert(l,idx v,v)`, `rt_list_replace(l,idx v,v)`, `rt_list_delete(l,idx v)`, `rt_list_clear(l)`, `rt_list_find(l,v)->f64` (1-based, 0 = absent), `rt_list_has(l,v)->i32`, `rt_list_string(l)->v`, `rt_list_grow(l,minCap)`, `rt_list_copy(dst l, src l)`. Index values may be "last", "random", "all" exactly as in TurboWarp.
-- Targets: `rt_goto(T,x,y)`, `rt_set_x`, `rt_set_y`, `rt_dir(T,f64)`, `rt_size(T,f64)`, `rt_costume(T,v)`, `rt_costume_index(T,f64 0-based)`, `rt_effect_set(T,i32 effect,f64)`, `rt_effect_change`, `rt_effects_clear(T)`, `rt_show(T,i32)`, `rt_rotation_style(T,i32)`, `rt_move(T,f64 steps)`, `rt_bounce(T)`. Fencing, clamping and wrap rules as in `rendered-target.js` / `getFencedPositionOfDrawable`.
+- Targets: `rt_goto(T,x,y)`, `rt_set_x`, `rt_set_y`, `rt_dir(T,f64)`, `rt_size(T,f64)`, `rt_costume(T,v)`, `rt_costume_index(T,f64 0-based)`, `rt_effect_set(T,i32 effect,f64)`, `rt_effect_change`, `rt_effects_clear(T)`, `rt_show(T,i32)`, `rt_rotation_style(T,i32)`, `rt_move(T,f64 steps)`, `rt_bounce(T)` (the loader replaces it with `HostRuntime.bounce`, which measures the visible outline). Fencing, clamping and wrap rules as in `rendered-target.js` / `getFencedPositionOfDrawable`.
 - Pen: `rt_pen_clear()`, `rt_pen_down(T)`, `rt_pen_up(T)`, `rt_pen_size(T,f64)`, `rt_pen_size_change`, `rt_pen_color(T,v)`, `rt_pen_param(T,i32 0 color 1 saturation 2 brightness 3 transparency,f64)`, `rt_pen_param_change`, `rt_pen_stamp(T)`. Moving with the pen down emits a line, as TurboWarp's pen extension does.
 - Costume names for `rt_costume(T,v)`: `rt_costume_names(base i32, count i32, ptr to count values)`, called by the host per sprite.
 - GC: `rt_root_add(ptr,bytes)`, `rt_root_remove(ptr)`: 8-aligned ranges of words that may hold values. `rt_list_root(l)`, `rt_list_unroot(l)`. `rt_gc_maybe()` is called by the host between frames only; it may move strings and must update every rooted word.
@@ -117,7 +117,7 @@ A sprite's variables and list headers sit in one block `[vars, vars+varsSize)`: 
 
 ### Host imports (`h.*`)
 
-`now()->f64` (ms, Date.now), `days()->f64` (days since 2000), `random()->f64`, `key(v)->i32`, `broadcast(T,v,wait i32)->i32` (handle), `busy(handle)->i32` (a thread status: 0 finished, 1 running, 2 everything waited for is itself waiting, or a promise-style wait), `ask(T,v)->i32` (handle), `clone(T,v)`, `delete_clone(T)->i32` (1 if it was a clone), `stop_others(T)`, `stop_all()`, `touching(T,v)->i32`, `touching_color(T,v)->i32`, `color_touching(T,v,v)->i32`, `distance(T,v)->f64`, `goto(T,v)`, `towards(T,v)`, `backdrop(T,v,wait)->i32`, `sound(T,v,wait)->i32` (handle), `sound_stop()`, `sound_effect(T,i32 0 pitch 1 pan,f64,i32 change)`, `sound_effects_clear(T)`, `volume(T,f64,i32 change)`, `of(v object, v property, T)->v`, `layer(T,i32 0 front 1 back 2 forward by,f64)`, `monitor(T,v id,i32 visible)`, `say(T,v,i32 think)`, `drag(T,i32)`, `current(i32)->f64` (year month date dayofweek hour minute second), `timer_reset()`, `sleep(f64 seconds)->i32` (handle), `unsay(T,v)`, `last_key()->v`, `loudness()->f64`, `online()->i32`, `user_id()->v`.
+`now()->f64` (ms, Date.now), `days()->f64` (days since 2000), `random()->f64`, `key(v)->i32`, `broadcast(T,v,wait i32)->i32` (handle), `busy(handle)->i32` (a thread status: 0 finished, 1 running, 2 everything waited for is itself waiting, or a promise-style wait), `ask(T,v)->i32` (handle), `clone(T,v)`, `delete_clone(T)->i32` (1 if it was a clone), `stop_others(T)`, `stop_all()`, `touching(T,v)->i32`, `touching_color(T,v)->i32`, `color_touching(T,v,v)->i32`, `distance(T,v)->f64`, `goto(T,v)`, `towards(T,v)`, `backdrop(T,v,wait)->i32`, `sound(T,v,wait)->i32` (handle), `sound_stop()`, `sound_effect(T,i32 0 pitch 1 pan,f64,i32 change)->i32` (handle: Scratch waits one frame), `sound_effects_clear(T)`, `volume(T,f64,i32 change)->i32` (handle, as above), `of(v object, v property, T)->v`, `layer(T,i32 0 front 1 back 2 forward by,f64)`, `monitor(T,v id,i32 visible)`, `say(T,v,i32 think)`, `drag(T,i32)`, `current(i32)->f64` (year month date dayofweek hour minute second), `timer_reset()`, `sleep(f64 seconds)->i32` (handle), `unsay(T,v)`, `last_key()->v`, `loudness()->f64`, `online()->i32`, `user_id()->v`.
 
 ## Scheduler (host)
 
@@ -126,6 +126,25 @@ A port of `sequencer.js` `stepThreads` + `runtime.js` `_step`/`startHats` for co
 ## Test page API
 
 `web/index.html?headless` exposes `window.ref` with the same methods as `tools/ref/page.js` (`load(id,{virtual,seed})`, `flag`, `step(n,{gpu,budget})`, `key`, `mouse`, `shot`, `state`), so `node tools/ref/run.mjs --page web/index.html ...` drives either engine. With `virtual: true` both use the same virtual clock and `Math.random` sequence.
+
+## Fast paths in compiled code
+
+- Numeric expressions are computed without type checks, because every non-number word reads as NaN. One NaN check at the root decides whether to repeat the work on the exact path.
+- `batch.blood` does the same for a run of plain numeric `set` and `if` statements: it works on copies, checks once, and throws the copies away if anything was not a number.
+- Scripts that cannot pause keep variables in wasm locals and write them back at calls and at the end. Scripts that can pause also write to memory every time.
+
+## Renderer
+
+- Costumes become textures when first drawn. Small ones share 1024x1024 pages. Large SVGs are rasterized only where `cover.js` found something to see.
+- Textures have a budget (512 MB, or 256 MB on small devices). What was drawn longest ago is deleted and made again when needed. Nothing used in the current pass is deleted.
+- Sprites and stamps are instances; one draw reads up to 16 textures. There are two programs, with and without the costly effects.
+- Fully transparent stamps are skipped, and large ones are painted in pieces that leave out empty areas. Both must leave the picture unchanged.
+- A frame is drawn only when something changed: a target's `dirty`, a pen command, `requestRedraw`, or `renderer.stale`.
+- The player skips a step while the GPU has two frames left to finish, so the displayed FPS is what was really drawn.
+
+## Site
+
+`tools/site.mjs` gathers the published files in `out/site` and `wrangler deploy` publishes them. `worker/api.js` only passes on a project's title and token, since Scratch does not let other sites read them. `tools/serve.mjs` serves the same layout locally.
 
 ## Building
 
