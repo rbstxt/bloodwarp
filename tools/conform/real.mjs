@@ -143,9 +143,10 @@ async function measure(browser, server, engine, id, { frames, skip }) {
         while (cpu.length < maxFrames && now() - start < limitMs) {
           const t = now();
           dateCalls = 0;
+          const unclocked = ref.player?.runtime?.scheduler?.unclocked ?? 0;
           const r = await ref.step(1, { budget: 1e9 });
           cpu.push(r.cpu?.[0] ?? null);
-          passes.push(dateCalls);
+          passes.push(dateCalls + (ref.player?.runtime?.scheduler?.unclocked ?? 0) - unclocked);
           const rest = periodMs - (now() - t);
           if (rest > 0) await new Promise(resolve => setTimeout(resolve, rest));
         }

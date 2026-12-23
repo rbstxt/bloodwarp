@@ -70,7 +70,7 @@ Costume metrics table (address `rt_metrics(count)`, written by the host once cos
 +12 stamps ptr +16 stampCount +20 stampCap  stamp = 16 f32 (globalCostumeId, x, y, direction, size, rotationStyle, color, fisheye, whirl, pixelate, mosaic, brightness, ghost, 0, 0, 0) (raw Scratch effect values)
 +24 runs ptr  +28 runCount  +32 runCap      run   = 3 u32 (kind 0 line / 1 stamp, first, count), in draw order
 +36 cleared i32 (1: clear the pen layer before the runs)  +40 lastKind i32 (-1 none)
-+44 anyDirty i32 (set along with any target's dirty)  +48 i32 (host: a thread was started or stopped)
++44 anyDirty i32 (set along with any target's dirty)  +48 i32 (host: a thread was started or stopped)  +52 i32 (passes of the last `spin` that did not look at the clock)
 +64 the same three buffers as at +0, holding the frame before
 ```
 

@@ -68,6 +68,7 @@ export class Scheduler {
         this.timer = new StepTimer(runtime);
         this.activeThread = null;
         this.idle = 0; // threads of this pass that are only waiting
+        this.unclocked = 0; // passes after which spin did not look at the clock
     }
 
     static get WARP_TIME () { return 500; }
@@ -237,6 +238,7 @@ export class Scheduler {
                 // Passes with nothing else to do between them need not come back here.
                 values.writeI32(cmdPtr + 48, 0);
                 result = projectExports.spin(thread.func | 0, thread.target.ptr | 0, thread.framePtr | 0, cmdPtr | 0, until) | 0;
+                this.unclocked += values.readI32(cmdPtr + 52);
             } else result = projectExports.run(thread.func | 0, thread.target.ptr | 0, thread.framePtr | 0) | 0;
             // 3: it stopped where it had stopped before, and changed nothing on the way there.
             if (result === 3) this.idle++;
