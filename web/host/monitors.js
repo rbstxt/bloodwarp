@@ -134,6 +134,7 @@ export class Monitors {
     }
 
     update (force = false) {
+        if (!this.items.size) return;
         for (const item of this.items.values()) {
             if (item.shown !== item.visible) {
                 item.shown = item.visible;

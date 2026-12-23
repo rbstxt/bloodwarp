@@ -58,6 +58,14 @@ function* hostProgram (thread, runtime, script, log) {
                 yield 'yield';
             }
             break;
+        // The way compiled code asks: straight into memory, past the host.
+        case 'foreverRedrawWord':
+            while (true) {
+                log.push(`${thread.target.name}:${script.id}`);
+                new DataView(runtime.values.memory.buffer).setInt32(runtime.ioPtr + 20, 1, true);
+                yield 'yield';
+            }
+            break;
         default:
             throw new Error(`unknown host op ${action.op}`);
         }
@@ -215,6 +223,13 @@ compareScenario('redraw stops the inner sequencer loop', {
     targets: T,
     scripts: [
         {target: 'A', hat: 'flag', id: 'loop', actions: [{op: 'foreverRedraw'}]}
+    ]
+}, [{}, {}]);
+
+compareScenario('a redraw asked for by compiled code stops it too', {
+    targets: T,
+    scripts: [
+        {target: 'A', hat: 'flag', id: 'loop', actions: [{op: 'foreverRedrawWord'}]}
     ]
 }, [{}, {}]);
 

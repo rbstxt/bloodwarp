@@ -13,13 +13,22 @@ export const EFFECT = {
 };
 export const EFFECT_NAMES = Object.keys(EFFECT);
 
-export const convertEffects = (raw, out) => {
-    for (let i = 0; i < 7; i++) out[i] = EFFECT[EFFECT_NAMES[i]].converter(raw[i]);
-    return out;
-};
 export const effectMask = raw => {
     let mask = 0;
     for (let i = 0; i < 7; i++) if (raw[i]) mask |= 1 << i;
+    return mask;
+};
+// Converts all seven effects in one pass and returns the mask of those present.
+// Unrolled so the common case does not call through the EFFECT table by name.
+export const convertEffects = (raw, out) => {
+    let mask = 0, x;
+    x = raw[0]; if (x) mask |= 1; out[0] = (x / 200) % 1;
+    x = raw[1]; if (x) mask |= 2; out[1] = Math.max(0, (x + 100) / 100);
+    x = raw[2]; if (x) mask |= 4; out[2] = -x * Math.PI / 180;
+    x = raw[3]; if (x) mask |= 8; out[3] = Math.abs(x) / 10;
+    x = raw[4]; if (x) mask |= 16; out[4] = Math.max(1, Math.min(Math.round((Math.abs(x) + 10) / 10), 512));
+    x = raw[5]; if (x) mask |= 32; out[5] = Math.max(-100, Math.min(x, 100)) / 100;
+    x = raw[6]; if (x) mask |= 64; out[6] = 1 - (Math.max(0, Math.min(x, 100)) / 100);
     return mask;
 };
 

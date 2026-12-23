@@ -14,6 +14,12 @@ export const STATUS_YIELD = 2;
 export const STATUS_YIELD_TICK = 3;
 export const STATUS_DONE = 4;
 
+// Returned when no hat starts; callers only read it.
+const NO_THREADS = Object.freeze([]);
+const HAT_RESTART = {restartExistingThreads: true};
+const HAT_ADD = {restartExistingThreads: false};
+const HAT_EDGE = {restartExistingThreads: false, edgeActivated: true};
+
 let nextThreadSerial = 1;
 
 export class CompiledThread {
@@ -154,9 +160,9 @@ export class Scheduler {
     startHats (requestedHat, argument = null, optTarget = null) {
         const runtime = this.runtime;
         const hatMeta = Scheduler.hatMeta(requestedHat);
-        if (!hatMeta) return [];
+        if (!hatMeta) return NO_THREADS;
         const sprites = runtime.scriptsByHat.get(argument === null ? requestedHat : runtime.hatKey(requestedHat, argument));
-        if (!sprites) return [];
+        if (!sprites) return NO_THREADS;
         const newThreads = [];
         const startingThreadListLength = runtime.threads.length;
         const targets = optTarget ? [optTarget] : runtime.executableTargets;
@@ -203,14 +209,14 @@ export class Scheduler {
 
     static hatMeta (hat) {
         switch (hat) {
-        case 'flag': return {restartExistingThreads: true};
-        case 'key': return {restartExistingThreads: false};
-        case 'broadcast': return {restartExistingThreads: true};
-        case 'clone': return {restartExistingThreads: false};
-        case 'click': return {restartExistingThreads: true};
-        case 'backdrop': return {restartExistingThreads: true};
-        case 'greater': return {restartExistingThreads: false, edgeActivated: true};
-        case 'touching': return {restartExistingThreads: false, edgeActivated: true};
+        case 'flag': return HAT_RESTART;
+        case 'key': return HAT_ADD;
+        case 'broadcast': return HAT_RESTART;
+        case 'clone': return HAT_ADD;
+        case 'click': return HAT_RESTART;
+        case 'backdrop': return HAT_RESTART;
+        case 'greater': return HAT_EDGE;
+        case 'touching': return HAT_EDGE;
         default: return null;
         }
     }
@@ -261,7 +267,7 @@ export class Scheduler {
         const until = this.timer.timeElapsed === StepTimer.prototype.timeElapsed && !runtime.turboMode ? this.timer.startTime + WORK_TIME : 0;
         let numActiveThreads = Infinity;
         let ranFirstTick = false;
-        const doneThreads = [];
+        let doneThreads = null;
 
         while (runtime.threads.length > 0 &&
                numActiveThreads > 0 &&
@@ -300,7 +306,7 @@ export class Scheduler {
                     } else {
                         runtime.threadMap.delete(thread.id);
                         this.cleanupThread(thread);
-                        doneThreads.push(thread);
+                        (doneThreads || (doneThreads = [])).push(thread);
                     }
                 }
                 runtime.threads.length = nextActiveThread;
@@ -313,7 +319,7 @@ export class Scheduler {
 
         this.activeThread = null;
         this.sweep();
-        return doneThreads;
+        return doneThreads || NO_THREADS;
     }
 }
 

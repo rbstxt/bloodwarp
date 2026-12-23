@@ -81,6 +81,7 @@ export function* oracleProgram (thread, runtime, script, log) {
             runtime.requestRedraw();
             break;
         case 'foreverRedraw':
+        case 'foreverRedrawWord':
             while (true) {
                 log.push(`${thread.target.getName()}:${script.id}`);
                 runtime.requestRedraw();

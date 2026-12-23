@@ -41,6 +41,9 @@ export class HostRuntime {
 
         this.ioPtr = rt.rt_io() >>> 0;
         this.cmdPtr = rt.rt_cmd() >>> 0;
+        this._ioFencing = this.fencing ? 1 : 0;
+        this._ioMiscLimits = this.miscLimits ? 1 : 0;
+        this._ioTurbo = this.turboMode ? 1 : 0;
         this.initializeIO();
 
         this.targets = [];
@@ -139,25 +142,43 @@ export class HostRuntime {
     random () { return this.env.random(); }
     updateCurrentMSecs () {
         this.currentMSecs = this.dateNow();
-        this.values.writeF64(this.ioPtr + 88, this.currentMSecs);
+        const values = this.values;
+        values.refresh();
+        const dv = values.dv;
+        dv.setFloat64(this.ioPtr + 88, this.currentMSecs, true);
         // Scratch's clock uses currentMSecs, which is constant during one
         // sequencer step. Keep the wasm-visible project timer on that clock.
-        this.values.writeF64(this.ioPtr + 24, Math.max(0, (this.currentMSecs - this.projectTimerStart) / 1000));
+        dv.setFloat64(this.ioPtr + 24, Math.max(0, (this.currentMSecs - this.projectTimerStart) / 1000), true);
     }
 
+    // Lives in memory only: compiled code sets it too (a wait asks for a redraw).
     get redrawRequested () {
-        return this.values.readI32(this.ioPtr + 20) !== 0;
+        const values = this.values;
+        values.refresh();
+        return values.i32[(this.ioPtr + 20) >> 2] !== 0;
     }
     set redrawRequested (value) {
-        if (value) this.pictureChanged = true;
-        this.values.writeI32(this.ioPtr + 20, value ? 1 : 0);
+        this.values.refresh();
+        this._setRedraw(!!value, this.values.i32);
     }
     requestRedraw () { this.redrawRequested = true; }
 
+    _setRedraw (value, i32) {
+        if (value) this.pictureChanged = true;
+        i32[(this.ioPtr + 20) >> 2] = value ? 1 : 0;
+    }
+
     updateFrameIO () {
-        this.values.writeI32(this.ioPtr + 48, this.fencing ? 1 : 0);
-        this.values.writeI32(this.ioPtr + 52, this.miscLimits ? 1 : 0);
-        this.values.writeI32(ioOr0(this) + 60, this.turboMode ? 1 : 0);
+        const fencing = this.fencing ? 1 : 0, miscLimits = this.miscLimits ? 1 : 0, turbo = this.turboMode ? 1 : 0;
+        if (fencing === this._ioFencing && miscLimits === this._ioMiscLimits && turbo === this._ioTurbo) return;
+        this._ioFencing = fencing;
+        this._ioMiscLimits = miscLimits;
+        this._ioTurbo = turbo;
+        this.values.refresh();
+        const i32 = this.values.i32, io = this.ioPtr >> 2;
+        i32[io + 12] = fencing;
+        i32[io + 13] = miscLimits;
+        i32[io + 15] = turbo;
     }
 
     resetProjectTimer () {
@@ -285,6 +306,7 @@ export class HostRuntime {
     flushPendingMemoryFrees () {
         // Target structs are tiny and a script can still be unwinding after
         // delete_this_clone, so defer the actual rt_free until frame end.
+        if (!this.pendingMemoryFrees.length) return;
         for (const target of this.pendingMemoryFrees.splice(0)) target.disposeCloneMemory();
     }
 
@@ -395,29 +417,34 @@ export class HostRuntime {
         const values = this.values;
         values.refresh();
         const i32 = values.i32, cmd = this.cmdPtr >> 2;
-        if (i32[cmd + 1] | i32[cmd + 4] | i32[cmd + 7] | i32[cmd + 9]) this.redrawRequested = true;
+        if (i32[cmd + 1] | i32[cmd + 4] | i32[cmd + 7] | i32[cmd + 9]) this._setRedraw(true, i32);
         // rt sets this word along with any target's. Only hidden targets being dirty stays so until
         // rt marks one again, which it also does when one is shown.
         if (!i32[cmd + 11]) return;
         i32[cmd + 11] = 0;
         for (const target of this.targets) {
             if (target.disposed) continue;
-            if (i32[(target.ptr + TargetOffset.dirty) >> 2] && (target.visible || target.isStage)) {
-                this.redrawRequested = true;
+            if (i32[target.dirtyWord] && (i32[(target.ptr + TargetOffset.visible) >> 2] || target.isStage)) {
+                this._setRedraw(true, i32);
                 break;
             }
         }
     }
 
     clearTargetDirty () {
-        for (const target of this.targets) this.values.writeI32(target.ptr + TargetOffset.dirty, 0);
+        const values = this.values;
+        values.refresh();
+        const i32 = values.i32;
+        for (const target of this.targets) i32[target.dirtyWord] = 0;
     }
 
     // Movies often hold a picture for many frames; drawing it again would only cost GPU time.
     needsDraw () {
         this.syncVisualRedraw();
         if (this.pictureChanged || !this.renderer || this.renderer.stale !== false) return true;
-        for (const target of this.targets) if (this.values.readI32(target.ptr + TargetOffset.dirty)) return true;
+        // syncVisualRedraw refreshed the views and no wasm ran since.
+        const i32 = this.values.i32;
+        for (const target of this.targets) if (i32[target.dirtyWord]) return true;
         return false;
     }
 
@@ -443,7 +470,11 @@ export class HostRuntime {
 
     _step () {
         // Remove threads killed outside the previous sequencer pass, mirroring runtime._step.
-        if (this.threads.some(thread => thread.isKilled)) {
+        let killed = false;
+        for (let i = 0; i < this.threads.length; i++) {
+            if (this.threads[i].isKilled) { killed = true; break; }
+        }
+        if (killed) {
             const kept = [];
             for (const thread of this.threads) {
                 if (thread.isKilled) this.scheduler.cleanupThread(thread);
@@ -470,7 +501,6 @@ export class HostRuntime {
         if (this.monitors && this.monitors.update) this.monitors.update();
         if (this.needsDraw()) this.drawFrame();
         if (this.rt.rt_gc_maybe) {
-            this.values.refresh();
             this.rt.rt_gc_maybe();
             this.values.refresh();
         }
@@ -481,7 +511,8 @@ export class HostRuntime {
 
     setTurboMode (value) {
         this.turboMode = !!value;
-        this.values.writeI32(this.ioPtr + 60, this.turboMode ? 1 : 0);
+        this._ioTurbo = this.turboMode ? 1 : 0;
+        this.values.writeI32(this.ioPtr + 60, this._ioTurbo);
     }
 
     allocateHandle (data) {
@@ -593,7 +624,5 @@ export class HostRuntime {
         return ask;
     }
 }
-
-function ioOr0 (runtime) { return runtime.ioPtr; }
 
 export default HostRuntime;

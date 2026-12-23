@@ -17,6 +17,8 @@ export class HostTarget {
         this.runtime = runtime;
         this.info = info;
         this.ptr = ptr >>> 0;
+        // Index of the dirty word in an Int32Array view of memory.
+        this.dirtyWord = (this.ptr >> 2) + (TargetOffset.dirty >> 2);
         this.id = nextHostId++;
         this.name = info.name;
         this.isStage = !!info.isStage;

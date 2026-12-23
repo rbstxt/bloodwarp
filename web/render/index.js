@@ -2,7 +2,7 @@
 import {findCover, proveSolid, gridCover, gridSolid, moveBox} from './cover.js';
 import {tightBounds} from './hull.js';
 import {ortho, Affine, computeDrawableAffine, moveDrawableAffine, aabbFromAffine, Bounds} from './math.js';
-import {EFFECT_NAMES, convertEffects, effectMask, tintColor, transformColor, transformPoint} from './effects.js';
+import {convertEffects, tintColor, transformColor, transformPoint} from './effects.js';
 import {CostumeStore} from './costumes.js';
 import {BubbleStore} from './bubbles.js';
 import {Silhouette} from './silhouette.js';
@@ -264,6 +264,19 @@ class Renderer {
         this._quadModel = new Float32Array(16);
         this._quadUniforms = new Map();
         this._programs = new Map();
+        // Last WebGL state set through the helpers below, to skip repeated calls.
+        this._glProgram = null;
+        this._glFramebuffer = null;
+        this._glVAO = null;
+        this._glViewportW = -1;
+        this._glViewportH = -1;
+        this._glActiveTexture = 0;
+        this._clearR = NaN; this._clearG = NaN; this._clearB = NaN; this._clearA = NaN;
+        this._quadTexture = null;
+        this._quadNearest = false;
+        this._lineView = null;
+        this._segmentPool = [];
+        this._batchPool = [];
         this._initGL();
         canvas.width = width;
         canvas.height = height;
@@ -274,6 +287,7 @@ class Renderer {
 
     _initGL () {
         const gl = this.gl;
+        this._depthAttachment = [gl.DEPTH_ATTACHMENT];
         gl.disable(gl.DEPTH_TEST);
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -368,6 +382,50 @@ class Renderer {
         this.lineScaleData = new Float32Array(LINE_CAP_FLOATS);
     }
 
+    // WebGL state is repeated every frame; a compare is cheaper than the call.
+    _useProgram (program) {
+        if (this._glProgram !== program) {
+            this.gl.useProgram(program);
+            this._glProgram = program;
+        }
+    }
+
+    _bindFramebuffer (framebuffer) {
+        if (this._glFramebuffer !== framebuffer) {
+            this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, framebuffer);
+            this._glFramebuffer = framebuffer;
+        }
+    }
+
+    _setViewport (width, height) {
+        if (this._glViewportW !== width || this._glViewportH !== height) {
+            this.gl.viewport(0, 0, width, height);
+            this._glViewportW = width;
+            this._glViewportH = height;
+        }
+    }
+
+    _setClearColor (r, g, b, a) {
+        if (this._clearR !== r || this._clearG !== g || this._clearB !== b || this._clearA !== a) {
+            this.gl.clearColor(r, g, b, a);
+            this._clearR = r; this._clearG = g; this._clearB = b; this._clearA = a;
+        }
+    }
+
+    _bindVertexArray (vao) {
+        if (this._glVAO !== vao) {
+            this.gl.bindVertexArray(vao);
+            this._glVAO = vao;
+        }
+    }
+
+    _activeTexture (unit) {
+        if (this._glActiveTexture !== unit) {
+            this.gl.activeTexture(this.gl.TEXTURE0 + unit);
+            this._glActiveTexture = unit;
+        }
+    }
+
     // Where the draw's first picture lies in the instance buffer.
     _pointInstances (first) {
         const gl = this.gl, stride = INSTANCE_STRIDE * 4, start = first * stride;
@@ -409,7 +467,7 @@ class Renderer {
         if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
             throw new Error(`WebGL program link failed: ${gl.getProgramInfoLog(program)} ${gl.getAttachedShaders(program).map(x => gl.getShaderInfoLog(x)).join(' ')}`);
         }
-        gl.useProgram(program);
+        this._useProgram(program);
         gl.uniform1iv(gl.getUniformLocation(program, 'u_skins'), Array.from({length: TEXTURE_SLOTS}, (_, i) => i));
         this.instancePrograms[features] = {program, ready: true};
     }
@@ -449,16 +507,16 @@ class Renderer {
         this.penHeight = Math.max(1, Math.round(height));
         this.penTexture = createTexture(gl, this.penWidth, this.penHeight, gl.NEAREST);
         this.penFramebuffer = gl.createFramebuffer();
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFramebuffer);
+        this._bindFramebuffer(this.penFramebuffer);
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.penTexture, 0);
         if (this.penDepth) gl.deleteRenderbuffer(this.penDepth);
         this.penDepth = gl.createRenderbuffer();
         gl.bindRenderbuffer(gl.RENDERBUFFER, this.penDepth);
         gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, this.penWidth, this.penHeight);
         gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, this.penDepth);
-        gl.clearColor(0, 0, 0, 0);
+        this._setClearColor(0, 0, 0, 0);
         gl.clear(gl.COLOR_BUFFER_BIT);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        this._bindFramebuffer(null);
         this.penSilhouette = new Silhouette();
         this.penPixels = new Uint8ClampedArray(this.penWidth * this.penHeight * 4);
         this.penSilDirty = this.penEmpty = true;
@@ -468,11 +526,11 @@ class Renderer {
     _copyOldPenTexture (oldTexture) {
         // Preserve the previous pen image exactly like TurboWarp does when render quality changes.
         const gl = this.gl;
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFramebuffer);
-        gl.viewport(0, 0, this.penWidth, this.penHeight);
+        this._bindFramebuffer(this.penFramebuffer);
+        this._setViewport(this.penWidth, this.penHeight);
         const program = this._spriteProgram('default', 0);
-        gl.useProgram(program);
-        gl.bindVertexArray(this.spriteVAO);
+        this._useProgram(program);
+        this._bindVertexArray(this.spriteVAO);
         const locations = uniformLocations(this.gl, program, ['u_projectionMatrix', 'u_modelMatrix', 'u_skin', 'u_skinSize']);
         const projection = ortho(this.penWidth / 2, this.penWidth / -2, this.penHeight / -2, this.penHeight / 2, -1, 1, new Float32Array(16));
         const model = new Float32Array(16);
@@ -480,13 +538,12 @@ class Renderer {
         gl.uniformMatrix4fv(locations.u_projectionMatrix, false, projection);
         gl.uniformMatrix4fv(locations.u_modelMatrix, false, model);
         gl.uniform2f(locations.u_skinSize, this.penWidth, this.penHeight);
-        gl.activeTexture(gl.TEXTURE0);
+        this._activeTexture(0);
         gl.bindTexture(gl.TEXTURE_2D, oldTexture);
         setTextureFilter(gl, oldTexture, true);
         gl.uniform1i(locations.u_skin, 0);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
-        gl.bindVertexArray(null);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        this._bindFramebuffer(null);
     }
 
     _setHQ (hq, initial = false) {
@@ -580,27 +637,23 @@ class Renderer {
         return views;
     }
 
-    _consumePen (memory, cmdPtr) {
-        const v = this._memoryViews(memory);
+    _consumePen (v, cmdPtr) {
         const ci = cmdPtr >> 2;
+        if (!this._penChanges(v, ci)) return;
         const linesPtr = v.u32[ci];
         const stampsPtr = v.u32[(ci + 3)];
         const runsPtr = v.u32[(ci + 6)];
         const runCount = v.u32[(ci + 7)];
-        if (!this._penChanges(v, ci)) return;
         this.penChanged = this.drew = true;
         this.forgetLook();
         this.costumes.nextPass();
         const gl = this.gl;
+        this._bindFramebuffer(this.penFramebuffer);
+        this._setViewport(this.penWidth, this.penHeight);
         if (v.i32[(ci + 9)]) {
-            gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFramebuffer);
-            gl.viewport(0, 0, this.penWidth, this.penHeight);
-            gl.clearColor(0, 0, 0, 0);
+            this._setClearColor(0, 0, 0, 0);
             gl.clear(gl.COLOR_BUFFER_BIT);
             this.penSilDirty = this.penEmpty = true;
-        } else {
-            gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFramebuffer);
-            gl.viewport(0, 0, this.penWidth, this.penHeight);
         }
         let hasLines = false;
         for (let r = 0; r < runCount; r++) {
@@ -622,12 +675,18 @@ class Renderer {
             else this._drawStamps(v, stampsPtr, first, count);
         }
         // Depth is only of use within one run of stamps: spare the GPU keeping it.
-        gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.DEPTH_ATTACHMENT]);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.invalidateFramebuffer(gl.FRAMEBUFFER, this._depthAttachment);
+        this._bindFramebuffer(null);
     }
 
     flushPen (memory, cmdPtr) {
-        this._consumePen(memory, cmdPtr);
+        this._consumePen(this._memoryViews(memory), cmdPtr);
+    }
+
+    _lineFloats (v, byteOffset, floats) {
+        const view = this._lineView;
+        if (view && view.buffer === v.buffer && view.byteOffset === byteOffset && view.length === floats) return view;
+        return (this._lineView = new Float32Array(v.buffer, byteOffset, floats));
     }
 
     _uploadLines (v, linesPtr, lineCount) {
@@ -641,12 +700,11 @@ class Renderer {
             this.lineScaleData = new Float32Array(capacity);
         }
         gl.bindBuffer(gl.ARRAY_BUFFER, this.lineDataBuffer);
-        const byteOffset = linesPtr;
+        const source = this._lineFloats(v, linesPtr, floats);
         // A new buffer of just this size: writing into the old one can wait for the draws that still use it.
         if (this.penQuality === 1) {
-            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v.buffer, byteOffset, floats), gl.STREAM_DRAW);
+            gl.bufferData(gl.ARRAY_BUFFER, source, gl.STREAM_DRAW);
         } else {
-            const source = new Float32Array(v.buffer, byteOffset, floats);
             const scaled = this.lineScaleData;
             const q = this.penQuality;
             for (let i = 0; i < floats; i += FLOATS_PER_LINE) {
@@ -664,36 +722,35 @@ class Renderer {
 
     _drawLines (first, count) {
         const gl = this.gl;
-        gl.useProgram(this.lineProgram);
+        this._useProgram(this.lineProgram);
         gl.uniform2f(this.lineUniforms.u_stageSize, this.penWidth, this.penHeight);
-        gl.bindVertexArray(this.lineVAO);
+        this._bindVertexArray(this.lineVAO);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.lineDataBuffer);
         const byteOffset = first * FLOATS_PER_LINE * 4;
         gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 40, byteOffset);
         gl.vertexAttribPointer(3, 2, gl.FLOAT, false, 40, byteOffset + 16);
         gl.vertexAttribPointer(4, 4, gl.FLOAT, false, 40, byteOffset + 24);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
-        gl.bindVertexArray(null);
         this.drawStats.drawCalls++;
         this.drawStats.lines += count;
         this.penSilDirty = true;
     }
 
     _targetState (v, ptr, out = {}) {
-        const fi = ptr >> 3;
-        const ii = ptr >> 2;
-        out.x = v.f64[fi];
-        out.y = v.f64[fi + 1];
-        out.direction = v.f64[fi + 2];
-        out.size = v.f64[fi + 3];
-        for (let e = 0; e < 7; e++) out.rawEffects[e] = v.f64[fi + 5 + e];
-        out.costumeIndex = v.i32[ii + 24];
-        out.visible = !!v.i32[ii + 25];
-        out.rotationStyle = v.i32[ii + 27];
-        out.spriteIndex = v.i32[ii + 28];
-        out.isStage = !!v.i32[ii + 31];
-        out.costumeBase = v.i32[ii + 47];
-        out.costumeCount = v.i32[ii + 48];
+        const fi = ptr >> 3, ii = ptr >> 2, f64 = v.f64, i32 = v.i32, raw = out.rawEffects;
+        out.x = f64[fi];
+        out.y = f64[fi + 1];
+        out.direction = f64[fi + 2];
+        out.size = f64[fi + 3];
+        raw[0] = f64[fi + 5]; raw[1] = f64[fi + 6]; raw[2] = f64[fi + 7]; raw[3] = f64[fi + 8];
+        raw[4] = f64[fi + 9]; raw[5] = f64[fi + 10]; raw[6] = f64[fi + 11];
+        out.costumeIndex = i32[ii + 24];
+        out.visible = !!i32[ii + 25];
+        out.rotationStyle = i32[ii + 27];
+        out.spriteIndex = i32[ii + 28];
+        out.isStage = !!i32[ii + 31];
+        out.costumeBase = i32[ii + 47];
+        out.costumeCount = i32[ii + 48];
         out.globalCostume = out.costumeBase + out.costumeIndex;
         return out;
     }
@@ -714,8 +771,7 @@ class Renderer {
         state.renderDirection = direction;
         state.scaleX = sx;
         state.scaleY = sy;
-        state.mask = effectMask(state.rawEffects);
-        convertEffects(state.rawEffects, state.fx);
+        state.mask = convertEffects(state.rawEffects, state.fx);
         state.drawableScaleX = sx * fbScaleX;
         state.drawableScaleY = sy * fbScaleY;
         computeDrawableAffine(
@@ -883,9 +939,15 @@ class Renderer {
     _endSegment () {
         const first = this.segmentStart, count = this.batchCount - first;
         if (!count) return;
-        this.segments.push({first, count, features: this.batchFeatures, textures: this.batchTextures, filters: this.batchFilters});
-        this.batchTextures = [];
-        this.batchFilters = [];
+        const segment = this._segmentPool.pop() || {first: 0, count: 0, features: 0, textures: null, filters: null};
+        segment.first = first;
+        segment.count = count;
+        segment.features = this.batchFeatures;
+        segment.textures = this.batchTextures;
+        segment.filters = this.batchFilters;
+        this.segments.push(segment);
+        this.batchTextures = this._batchPool.pop() || [];
+        this.batchFilters = this._batchPool.pop() || [];
         this.segmentStart = this.batchCount;
     }
 
@@ -901,8 +963,8 @@ class Renderer {
             gl.depthFunc(gl.LESS);
             gl.clear(gl.DEPTH_BUFFER_BIT);
             gl.colorMask(false, false, false, false);
-            gl.useProgram(this.solidProgram);
-            gl.bindVertexArray(this.solidVAO);
+            this._useProgram(this.solidProgram);
+            this._bindVertexArray(this.solidVAO);
             gl.bindBuffer(gl.ARRAY_BUFFER, this.solidBuffer);
             gl.bufferData(gl.ARRAY_BUFFER, this.solidData, gl.STREAM_DRAW, 0, this.solidCount * SOLID_STRIDE);
             gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, this.solidCount);
@@ -910,12 +972,17 @@ class Renderer {
             gl.depthMask(false);
             this.drawStats.drawCalls++;
         }
-        gl.bindVertexArray(this.instanceVAO);
+        this._bindVertexArray(this.instanceVAO);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
         // Only what this draw uses: a buffer of full size costs megabytes on every call.
         gl.bufferData(gl.ARRAY_BUFFER, this.instanceData, gl.STREAM_DRAW, 0, count * INSTANCE_STRIDE);
-        for (const segment of this.segments) this._drawSegment(segment);
-        gl.bindVertexArray(null);
+        for (const segment of this.segments) {
+            this._drawSegment(segment);
+            segment.textures.length = 0;
+            segment.filters.length = 0;
+            this._batchPool.push(segment.textures, segment.filters);
+            this._segmentPool.push(segment);
+        }
         if (hiding) {
             gl.depthMask(true);
             gl.disable(gl.DEPTH_TEST);
@@ -928,7 +995,7 @@ class Renderer {
     _drawSegment ({first, count, features, textures, filters}) {
         const gl = this.gl;
         const chosen = textures.length === 1 ? this._programFor(features | SINGLE, features) : features;
-        gl.useProgram(this.instancePrograms[chosen].program);
+        this._useProgram(this.instancePrograms[chosen].program);
         // A slot without a texture of its own still has to hold one that can be read.
         for (let i = 0; i < (chosen & SINGLE ? 1 : TEXTURE_SLOTS); i++) {
             const texture = textures[i] || textures[0], filter = filters[textures[i] ? i : 0];
@@ -937,11 +1004,11 @@ class Renderer {
                 this.boundSamplers[i] = filter;
             }
             if (this.boundTextures[i] === texture) continue;
-            gl.activeTexture(gl.TEXTURE0 + i);
+            this._activeTexture(i);
             gl.bindTexture(gl.TEXTURE_2D, texture);
             this.boundTextures[i] = texture;
         }
-        gl.activeTexture(gl.TEXTURE0);
+        this._activeTexture(0);
         if (this.pointedAt !== first) {
             this._pointInstances(first);
             this.pointedAt = first;
@@ -952,18 +1019,18 @@ class Renderer {
 
     _drawStamps (v, stampsPtr, first, count) {
         const state = this._stampState || (this._stampState = this._newTargetState());
-        const q = this.penQuality;
+        const q = this.penQuality, f32 = v.f32, costumes = this.costumes.costumes;
         for (let i = 0; i < count; i++) {
             const baseF = (stampsPtr >> 2) + (first + i) * 16;
-            const gid = Math.round(v.f32[baseF]);
-            const costume = this.costumes.costumes[gid];
+            const gid = Math.round(f32[baseF]);
+            const costume = costumes[gid];
             if (!costume) continue;
-            state.x = v.f32[baseF + 1];
-            state.y = v.f32[baseF + 2];
-            state.direction = v.f32[baseF + 3];
-            state.size = v.f32[baseF + 4];
-            state.rotationStyle = v.f32[baseF + 5] | 0;
-            for (let e = 0; e < 7; e++) state.rawEffects[e] = v.f32[baseF + 6 + e];
+            state.x = f32[baseF + 1];
+            state.y = f32[baseF + 2];
+            state.direction = f32[baseF + 3];
+            state.size = f32[baseF + 4];
+            state.rotationStyle = f32[baseF + 5] | 0;
+            for (let e = 0; e < 7; e++) state.rawEffects[e] = f32[baseF + 6 + e];
             this._prepareCostumeState(state, costume, q, q);
             if (!state.variant) {
                 // Its image is still decoding: the same commands may give another picture.
@@ -1023,16 +1090,19 @@ class Renderer {
         model[2] = 0; model[3] = 0; model[6] = 0; model[7] = 0;
         model[8] = 0; model[9] = 0; model[10] = 1; model[11] = 0;
         model[12] = affine.m12; model[13] = affine.m13; model[14] = 0; model[15] = 1;
-        gl.useProgram(program);
+        this._useProgram(program);
         gl.uniformMatrix4fv(locations.u_projectionMatrix, false, this.projection);
         gl.uniformMatrix4fv(locations.u_modelMatrix, false, model);
         gl.uniform2f(locations.u_skinSize, width, height);
-        gl.activeTexture(gl.TEXTURE0);
-        setTextureFilter(gl, texture, nearest);
+        this._activeTexture(0);
+        if (this._quadTexture !== texture || this._quadNearest !== nearest) {
+            setTextureFilter(gl, texture, nearest);
+            this._quadTexture = texture;
+            this._quadNearest = nearest;
+        } else gl.bindTexture(gl.TEXTURE_2D, texture);
         gl.uniform1i(locations.u_skin, 0);
-        gl.bindVertexArray(this.spriteVAO);
+        this._bindVertexArray(this.spriteVAO);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
-        gl.bindVertexArray(null);
         this.drawStats.drawCalls++;
     }
 
@@ -1091,35 +1161,33 @@ class Renderer {
         this.drawStats.drawCalls = 0;
         this.drawStats.stamps = 0;
         this.drawStats.lines = 0;
-        this._consumePen(memory, cmdPtr);
+        const v = this._memoryViews(memory);
+        this._consumePen(v, cmdPtr);
         // The browser keeps showing the last picture as long as nothing is drawn.
-        if (this._unchanged(this._memoryViews(memory), targetPtrs) && !this.stale && !this.penChanged) return;
+        if (this._unchanged(v, targetPtrs) && !this.stale && !this.penChanged) return;
         this.stale = this.penChanged = false;
         this.drew = true;
         const gl = this.gl;
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-        gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-        gl.clearColor(BG[0] * BG[3], BG[1] * BG[3], BG[2] * BG[3], BG[3]);
+        this._bindFramebuffer(null);
+        this._setViewport(this.canvas.width, this.canvas.height);
+        this._setClearColor(BG[0] * BG[3], BG[1] * BG[3], BG[2] * BG[3], BG[3]);
         gl.clear(gl.COLOR_BUFFER_BIT);
 
-        const v = this._memoryViews(memory);
         const fbScaleX = this.canvas.width / this.stageWidth;
         const fbScaleY = this.canvas.height / this.stageHeight;
         const states = this._targetStates || (this._targetStates = []);
         const placeX = 2 / this.stageWidth, placeY = 2 / this.stageHeight;
         // The pen layer lies just above the backdrop, whether or not the backdrop has anything to show.
+        // While it is empty there is nothing to put between the backdrop and the sprites.
         let penShown = false;
-        const drawPen = () => {
-            penShown = true;
-            this._flushInstances();
-            if (!this.penEmpty) this._drawQuad(this.penTexture, this.stageWidth, this.stageHeight, this.stageWidth / 2, this.stageHeight / 2,
-                0, 0, 100, 100, fbScaleX >= 1 && fbScaleY >= 1);
-        };
         for (let i = 0; i < targetPtrs.length; i++) {
             const ptr = targetPtrs[i];
             const state = states[i] || (states[i] = this._newTargetState());
             this._targetState(v, ptr, state);
-            if (!state.isStage && !penShown) drawPen();
+            if (!state.isStage && !penShown) {
+                penShown = true;
+                if (!this.penEmpty) this._drawPenLayer(fbScaleX, fbScaleY);
+            }
             const costume = this.costumes.costumes[state.globalCostume];
             if (!costume) continue;
             if (!state.visible && !state.isStage) continue;
@@ -1131,12 +1199,18 @@ class Renderer {
             }
             this._addInstance(state, placeX, placeY, 0, 0);
         }
-        if (penShown) this._flushInstances();
-        else drawPen();
+        if (!penShown && !this.penEmpty) this._drawPenLayer(fbScaleX, fbScaleY);
+        this._flushInstances();
         this._drawBubbles(v, targetPtrs, fbScaleX, fbScaleY);
         this.drawStats.totalDrawCalls += this.drawStats.drawCalls;
         this.drawStats.totalStamps += this.drawStats.stamps;
         this.drawStats.totalLines += this.drawStats.lines;
+    }
+
+    _drawPenLayer (fbScaleX, fbScaleY) {
+        this._flushInstances();
+        this._drawQuad(this.penTexture, this.stageWidth, this.stageHeight, this.stageWidth / 2, this.stageHeight / 2,
+            0, 0, 100, 100, fbScaleX >= 1 && fbScaleY >= 1);
     }
 
     _drawBubbles (v, targetPtrs, fbScaleX, fbScaleY) {
@@ -1190,9 +1264,9 @@ class Renderer {
     _updatePenSilhouette () {
         if (!this.penSilDirty) return;
         const gl = this.gl;
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFramebuffer);
+        this._bindFramebuffer(this.penFramebuffer);
         gl.readPixels(0, 0, this.penWidth, this.penHeight, gl.RGBA, gl.UNSIGNED_BYTE, this.penPixels);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        this._bindFramebuffer(null);
         this.penSilhouette.updatePixels(this.penWidth, this.penHeight, this.penPixels, true);
         this.penSilDirty = false;
         this.penReads++;
@@ -1339,7 +1413,7 @@ class Renderer {
 
     // Asks for the color in the rt_look block; rt_saw answers when nothing has changed since.
     touchingColor (memory, cmdPtr, targetPtr, targetPtrs) {
-        if (cmdPtr) this._consumePen(memory, cmdPtr);
+        if (cmdPtr) this._consumePen(this._memoryViews(memory), cmdPtr);
         this._updatePenSilhouette();
         const scene = this._sceneFor(targetPtr, targetPtrs), v = this._memoryViews(memory), {u32} = v, look = this._look.at >> 2;
         const wanted = u32[look + 7], maskKey = u32[look + 8];
