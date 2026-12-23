@@ -3,7 +3,7 @@ const untag = v => typeof v === 'string' ? v.replace(/^num:/, '') : v;
 // The order of the variables of a sprite says nothing about the project.
 const byName = states => states?.map?.(t => ({ ...t, ...Object.fromEntries(['vars', 'lists'].filter(k => t[k]).map(k => [k, [...t[k]].sort((x, y) => x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : String(x[1]) < String(y[1]) ? -1 : 1)])) })) ?? states;
 // A block may name a variable its sprite does not have. TurboWarp makes it when the script first
-// runs, Bloodwarp before the start, so a 0 or an empty list only one side has is no difference.
+// runs, BloodWarp before the start, so a 0 or an empty list only one side has is no difference.
 function shared(a, b) {
   if (!Array.isArray(a) || !Array.isArray(b)) return [a, b];
   const only = (xs, ys) => xs.map((t, i) => { const r = { ...t }; for (const k of ['vars', 'lists']) if (t[k] && ys[i]?.[k]) { const names = new Set(ys[i][k].map(v => v[0])); r[k] = t[k].filter(v => names.has(v[0]) || !(v[1] === 0 || (k === 'lists' && !(v[1]?.length ?? v[1])))); } return r; });
@@ -11,7 +11,7 @@ function shared(a, b) {
 }
 function valEq(a, b) {
   if (typeof a === 'number' && typeof b === 'number') return Object.is(a, b) || (Number.isNaN(a) && Number.isNaN(b));
-  // Bloodwarp stores "12" as 12 when the text is exactly how the number prints; Scratch code cannot tell.
+  // BloodWarp stores "12" as 12 when the text is exactly how the number prints; Scratch code cannot tell.
   if (typeof a !== typeof b && ['number', 'string'].includes(typeof a) && ['number', 'string'].includes(typeof b)) return String(a) === String(b);
   if (typeof a === 'string' && typeof b === 'string') return untag(a) === untag(b);
   return JSON.stringify(a) === JSON.stringify(b);

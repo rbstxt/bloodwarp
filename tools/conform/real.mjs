@@ -48,7 +48,7 @@ export function buildReport(entries) {
     if (!twOk || !bwOk) {
       const reasons = [];
       if (!twOk) reasons.push(`TurboWarp failed${tw?.error ? `: ${tw.error}` : ''}`);
-      if (!bwOk) reasons.push(`Bloodwarp failed${bw?.error ? `: ${bw.error}` : ''}`);
+      if (!bwOk) reasons.push(`BloodWarp failed${bw?.error ? `: ${bw.error}` : ''}`);
       note = reasons.join('; ');
     } else if (tw.cpuMedian == null || bw.cpuMedian == null) {
       note = 'no frames after skip';
@@ -62,7 +62,7 @@ export function buildReport(entries) {
       } else if (bw.cpuMedian > 0) {
         ratio = tw.cpuMedian / bw.cpuMedian;
       } else {
-        note = 'Bloodwarp median is zero';
+        note = 'BloodWarp median is zero';
       }
     }
     const errNotes = [];
@@ -92,7 +92,7 @@ export function buildReport(entries) {
   const lines = [
     '### Real-clock comparison',
     '',
-    '| id | title | TurboWarp ms (median / p95 / max) | Bloodwarp ms (median / p95 / max) | ratio | note |',
+    '| id | title | TurboWarp ms (median / p95 / max) | BloodWarp ms (median / p95 / max) | ratio | note |',
     '| --- | --- | ---: | ---: | ---: | --- |',
   ];
   for (const row of rows) {
@@ -101,7 +101,7 @@ export function buildReport(entries) {
     const ratioCell = row.ratio == null ? '-' : `${fmt(row.ratio, 2)}x${row.usesAllTime ? ' (passes)' : ''}`;
     lines.push(`| ${markdownCell(row.id)} | ${markdownCell(row.title || '-')} | ${twCell} | ${bwCell} | ${ratioCell} | ${markdownCell(row.note)} |`);
   }
-  lines.push('', 'Ratios compare medians, TurboWarp ms / Bloodwarp ms, so one long stall shows under max and not in the ratio; rows marked uses all its time compare passes per millisecond instead.', '');
+  lines.push('', 'Ratios compare medians, TurboWarp ms / BloodWarp ms, so one long stall shows under max and not in the ratio; rows marked uses all its time compare passes per millisecond instead.', '');
   lines.push(`**Summary:** median ratio ${fmt(summary.medianRatio, 2)}x over ${summary.compared} compared projects; at least 2x: ${summary.atLeast2x}; at least 5x: ${summary.atLeast5x}; below 1x: ${summary.below1x}; failed: ${summary.failed}.`);
   return { rows, summary, markdown: lines.join('\n') };
 }

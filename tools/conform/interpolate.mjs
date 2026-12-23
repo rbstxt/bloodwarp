@@ -1,5 +1,5 @@
 // usage: node tools/conform/interpolate.mjs [--frames 90] [--skip 30] [--times 0.25,0.5,0.75,1] [id...]
-// The pictures between two steps in TurboWarp and Bloodwarp: what they show, and what they cost.
+// The pictures between two steps in TurboWarp and BloodWarp: what they show, and what they cost.
 import { serve } from '../ref/server.mjs';
 import { launch, openProject, parseArgs, allIds, median } from './common.mjs';
 import { compareImages } from './images.mjs';

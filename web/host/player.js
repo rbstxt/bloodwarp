@@ -341,7 +341,7 @@ export function setupPage () {
     };
 
     const open = async (name, load) => {
-        document.title = `${name} - Bloodwarp`;
+        document.title = `${name} - BloodWarp`;
         notice.textContent = '';
         show('読み込み中', {progress: 0});
         try {
@@ -371,7 +371,7 @@ export function setupPage () {
         idInput.value = id;
         history.replaceState(null, '', `?id=${id}`);
         const result = await open(id, progress => player.load(id, progress));
-        if (result && result.title) document.title = `${result.title} - Bloodwarp`;
+        if (result && result.title) document.title = `${result.title} - BloodWarp`;
     };
     const loadFile = file => {
         idInput.value = '';

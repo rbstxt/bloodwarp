@@ -18,7 +18,7 @@ const loaders = { name: 'webpack-loaders', setup (b) {
     .replace('this.startingUntil > this.audioEngine.currentTime', 'this.startingUntil > (window.ref.t ? performance.now() / 1000 : this.audioEngine.currentTime)')
     .replace('this.startingUntil = currentTime + DECAY_DURATION', 'this.startingUntil = (window.ref.t ? performance.now() / 1000 : currentTime) + DECAY_DURATION')
     .replace('this.outputNode.start();', '$&\n        if (window.ref.t) window.ref.sounds.push({ player: this, node: this.outputNode, end: performance.now() + (this.buffer.duration * 1000 / this.playbackRate) });'), loader: 'js' }));
-  // 補間中のゴーストは「終わりの値＋変化量×時刻」と計算され、行き過ぎて見える。始めの値から進めるBloodwarpと、残りの絵だけを比べるために直す。
+  // 補間中のゴーストは「終わりの値＋変化量×時刻」と計算され、行き過ぎて見える。始めの値から進めるBloodWarpと、残りの絵だけを比べるために直す。
   b.onLoad({ filter: /scratch-vm\/src\/engine\/tw-interpolate\.js$/ }, a => ({ contents: readFileSync(a.path, 'utf8').replace('target.effects.ghost + (ghostChange * time)', 'interpolationData.ghost + (ghostChange * time)'), loader: 'js' }));
   // 文字の表をファイルから読む書き方なので、中身を埋め込む
   const trie = a => readFileSync(dirname(a.path) + '/classes.trie').toString('base64');

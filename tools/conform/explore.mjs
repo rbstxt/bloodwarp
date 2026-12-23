@@ -1,5 +1,5 @@
 // usage: node tools/conform/explore.mjs [--frames 600] <id...>
-// Plays a project in TurboWarp and Bloodwarp with the same keys and clicks, and names the first frame
+// Plays a project in TurboWarp and BloodWarp with the same keys and clicks, and names the first frame
 // where the sprites differ. It reaches the parts of a project a green flag alone does not.
 import { serve } from '../ref/server.mjs';
 import { launch, openProject, parseArgs, allIds } from './common.mjs';

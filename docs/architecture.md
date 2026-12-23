@@ -1,6 +1,6 @@
-# Bloodwarp architecture and contracts
+# BloodWarp architecture and contracts
 
-Bloodwarp runs Scratch projects in the browser. It must behave exactly like TurboWarp (compiler on, default options) and be much faster, first for pen/stamp movie projects and pen 3D engines (`tools/corpus/projects.json`).
+BloodWarp runs Scratch projects in the browser. It must behave exactly like TurboWarp (compiler on, default options) and be much faster, first for pen/stamp movie projects and pen 3D engines (`tools/corpus/projects.json`).
 
 ```
 project.json ──> engine/compiler (Blood → bwc.wasm) ──> project.wasm + static image + info JSON

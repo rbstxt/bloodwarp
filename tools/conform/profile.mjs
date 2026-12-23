@@ -1,5 +1,5 @@
 // usage: node tools/conform/profile.mjs [--from 30] [--frames 240] [--top 0] <id...>
-// Where Bloodwarp spends its CPU time: the project's own compiled code, the runtime, the host, drawing.
+// Where BloodWarp spends its CPU time: the project's own compiled code, the runtime, the host, drawing.
 import { serve } from '../ref/server.mjs';
 import { launch, openProject, parseArgs, allIds } from './common.mjs';
 

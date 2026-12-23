@@ -1,6 +1,6 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# Bloodwarp
+# BloodWarp
 
 Scratchの作品をブラウザで動かすプレイヤーです。作品をその場でWebAssemblyに変換し、WebGL2で描きます。変換器と実行時の部品は[Blood](https://github.com/anomalyco/blood)で書いています。
 
@@ -47,4 +47,4 @@ node tools/serve.mjs     # http://127.0.0.1:8620/
 
 TurboWarpとScratchから移植したファイルはMPL-2.0です。該当するファイルの先頭に書いてあります。`web/render/matrix/`はMIT、フォントはSIL OFLなどです。全文は[LICENSES](LICENSES)と`web/render/matrix/LICENSE`にあります。
 
-ScratchはScratch財団の登録商標です。BloodwarpはScratch財団ともTurboWarpとも関係ありません。
+ScratchはScratch財団の登録商標です。BloodWarpはScratch財団ともTurboWarpとも関係ありません。

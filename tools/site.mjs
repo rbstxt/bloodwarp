@@ -28,7 +28,7 @@ const define = {
 };
 const bundle = async (entry, format) => (await build({
     entryPoints: [root + 'web/host/' + entry], bundle: true, minify: true, write: false, format, target: 'es2022', define, legalComments: 'none', charset: 'utf8',
-    banner: {js: '/* Bloodwarp, MPL-2.0: https://github.com/rbstxt/bloodwarp */'}
+    banner: {js: '/* BloodWarp, MPL-2.0: https://github.com/rbstxt/bloodwarp */'}
 })).outputFiles[0].contents;
 
 const player = publish('player.js', await bundle('player.js', 'esm'));

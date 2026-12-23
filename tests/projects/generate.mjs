@@ -1,4 +1,4 @@
-// Generates the Bloodwarp micro-conformance projects. Plain node, no dependencies.
+// Generates the BloodWarp micro-conformance projects. Plain node, no dependencies.
 import { ProjectBuilder, N, PN, S } from './builder.mjs';
 import { mkdirSync, writeFileSync } from 'node:fs';
 
