@@ -1,7 +1,6 @@
 // Everything the page fetches. This small file runs first, inside the HTML, so that the chain
 // project info -> project -> assets starts before the rest of the program has even arrived.
 /* global BW_RT, BW_BWC */
-const utf8decode = new TextDecoder();
 const latin1 = new TextDecoder('latin1');
 
 // Both copies of this file (in the HTML and in the player) work on the same downloads.
@@ -26,45 +25,90 @@ const freeSlot = () => {
     else state.active--;
 };
 
-// Connections sometimes break, or go silent without breaking: ask once more. Only the few requests that
-// everything waits for have a time limit, since assets may rightly take long to get their turn.
-const PATIENCE = 8000;
-async function answerOf (url, options, limit) {
-    const control = new AbortController();
-    const timer = limit ? setTimeout(() => control.abort(), limit) : 0;
-    try {
-        return await fetch(url, {...options, signal: control.signal});
-    } finally {
-        clearTimeout(timer);
+// Connections sometimes break, or go silent without breaking. While nothing at all arrives, from
+// anywhere, for this long, whatever is still open is dropped and asked for again. A slow line is left
+// alone as long as it delivers something.
+const PATIENCE = 5000, TRIES = 4;
+const open = state.open ||= new Set();
+const heard = () => { state.heard = performance.now(); state.patience = PATIENCE; };
+const watch = () => {
+    if (state.watch) return;
+    heard();
+    let tick = performance.now();
+    state.watch = setInterval(() => {
+        // After a long pause of this page itself, what arrived meanwhile has not been counted yet.
+        const late = performance.now() - tick > 1500;
+        tick = performance.now();
+        if (late) heard();
+        if (!open.size) {
+            clearInterval(state.watch);
+            state.watch = 0;
+        } else if (performance.now() - state.heard > state.patience) {
+            state.heard = performance.now();
+            state.patience *= 2;
+            for (const control of open) control.abort();
+        }
+    }, 500);
+};
+
+// Fetches url and gives the response to use, which returns what is wanted from it.
+async function request (url, use, options) {
+    for (let left = TRIES; ; left--) {
+        const control = new AbortController();
+        let answered = false;
+        open.add(control);
+        watch();
+        try {
+            const response = await fetch(url, {...options, signal: control.signal});
+            heard();
+            if (!response.ok) {
+                answered = true;
+                const reason = (response.headers.get('content-type') || '').startsWith('text/plain') ? await response.text() : '';
+                throw new Error(reason || `${url}: HTTP ${response.status}`);
+            }
+            return await use(response);
+        } catch (error) {
+            // An answer such as "not found" stays the same however often one asks.
+            if (answered || left <= 1) throw error;
+            if (!control.signal.aborted) await new Promise(resolve => setTimeout(resolve, 300));
+        } finally {
+            open.delete(control);
+        }
     }
 }
 
-async function request (url, options, limit = 0) {
-    const response = await answerOf(url, options, limit).catch(() => answerOf(url, options, limit * 3));
-    if (!response.ok) {
-        const reason = (response.headers.get('content-type') || '').startsWith('text/plain') ? await response.text() : '';
-        throw new Error(reason || `${url}: HTTP ${response.status}`);
+async function readAll (response, scanner) {
+    const reader = response.body.getReader(), chunks = [];
+    let size = 0;
+    for (;;) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        heard();
+        // Some projects are stored as a whole sb3 file, which starts with PK.
+        if (!size && value[0] === 0x50) scanner = null;
+        if (scanner) scanner.add(value);
+        chunks.push(value);
+        size += value.length;
     }
-    return response;
+    if (chunks.length === 1 && chunks[0].length === chunks[0].buffer.byteLength) return chunks[0];
+    const bytes = new Uint8Array(size);
+    let at = 0;
+    for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.length; }
+    return bytes;
 }
 
 export async function fetchBytes (url, isSound = false) {
     await waitForSlot(isSound ? state.sounds : state.costumes);
     try {
-        const response = await request(url, isSound ? {priority: 'low'} : undefined);
-        return new Uint8Array(await response.arrayBuffer());
+        return await request(url, response => readAll(response), isSound ? {priority: 'low'} : undefined);
     } finally {
         freeSlot();
     }
 }
 
-const compile = async url => {
-    const response = await request(url, undefined, PATIENCE);
-    if (WebAssembly.compileStreaming && (response.headers.get('content-type') || '').startsWith('application/wasm')) {
-        return WebAssembly.compileStreaming(response);
-    }
-    return WebAssembly.compile(await response.arrayBuffer());
-};
+const compile = url => request(url, async response =>
+    (WebAssembly.compileStreaming && (response.headers.get('content-type') || '').startsWith('application/wasm') ?
+        WebAssembly.compileStreaming(response) : WebAssembly.compile(await response.arrayBuffer())));
 
 // The compiled runtime and compiler; compiling happens while they download, on other threads.
 export function engine () {
@@ -92,24 +136,6 @@ class AssetScanner {
         const open = text.lastIndexOf('{');
         this.rest = open > text.lastIndexOf('}') && text.length - open < 4096 ? text.slice(open) : '';
     }
-}
-
-async function readAll (response, scanner) {
-    const reader = response.body.getReader(), chunks = [];
-    let size = 0;
-    for (;;) {
-        const {done, value} = await reader.read();
-        if (done) break;
-        // Some projects are stored as a whole sb3 file, which starts with PK.
-        if (!size && value[0] === 0x50) scanner = null;
-        if (scanner) scanner.add(value);
-        chunks.push(value);
-        size += value.length;
-    }
-    const bytes = new Uint8Array(size);
-    let at = 0;
-    for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.length; }
-    return bytes;
 }
 
 // Scratch says when a project last changed, so one seen before need not be downloaded again.
@@ -143,16 +169,17 @@ const makeSource = (load, assetUrl) => {
 
 // Projects saved on this machine, for tests and measurements.
 const openSaved = id => makeSource(
-    async scanner => ({bytes: await readAll(await request(`/corpus/${encodeURIComponent(id)}/project.json`), scanner)}),
+    async scanner => ({bytes: await request(`/corpus/${encodeURIComponent(id)}/project.json`, response => readAll(response, scanner))}),
     name => `/corpus/${encodeURIComponent(id)}/assets/${encodeURIComponent(name)}`
 );
 
 const openScratch = id => makeSource(
     async scanner => {
-        const [answer, store] = await Promise.all([request(`/api/project/${id}`, undefined, PATIENCE), openStore()]);
-        const {title, author, token, modified} = JSON.parse(utf8decode.decode(await answer.arrayBuffer()));
+        const [answer, store] = await Promise.all([request(`/api/project/${id}`, response => response.json()), openStore()]);
+        const {title, author, token, modified} = answer;
         const key = `/project/${id}?${encodeURIComponent(modified)}`, known = store && modified && await store.match(key).catch(() => null);
-        const bytes = await readAll(known || await request(`https://projects.scratch.mit.edu/${id}?token=${encodeURIComponent(token)}`, undefined, PATIENCE), scanner);
+        const bytes = await (known ? readAll(known, scanner) :
+            request(`https://projects.scratch.mit.edu/${id}?token=${encodeURIComponent(token)}`, response => readAll(response, scanner)));
         if (store && modified && !known && bytes.length < 0x2000000) setTimeout(() => keep(store, key, bytes), 3000);
         return {bytes, title, author};
     },
