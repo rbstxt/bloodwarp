@@ -29,7 +29,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: 8
+      max-parallel: 16
       matrix: { id: "${{ fromJSON(needs.pick.outputs.ids) }}" }
     steps:
       - uses: actions/checkout@v4
@@ -56,7 +56,7 @@ jobs:
         shell: bash
       - name: Where the CPU time goes
         if: inputs.mode == 'profile'
-        run: node tools/conform/profile.mjs --top 6 ${{ matrix.id }} | tee -a "$GITHUB_STEP_SUMMARY"
+        run: (node tools/conform/profile.mjs --top 6 ${{ matrix.id }}; node tools/conform/calls.mjs --top 16 ${{ matrix.id }}) | tee -a "$GITHUB_STEP_SUMMARY"
         shell: bash
       - name: Measure against TurboWarp
         if: inputs.mode == 'bench'
