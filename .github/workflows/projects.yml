@@ -64,5 +64,5 @@ jobs:
         shell: bash
       - name: Measure against TurboWarp in real time
         if: inputs.mode == 'real'
-        run: node tools/conform/real.mjs --frames 75 --skip 30 ${{ matrix.id }}
+        run: node tools/conform/real.mjs --frames 240 --skip 60 --limit 20000 --reps 3 ${{ matrix.id }}
         shell: bash

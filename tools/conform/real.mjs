@@ -1,6 +1,9 @@
-// usage: node tools/conform/real.mjs [--frames 75] [--skip 30] [ids...]
+// usage: node tools/conform/real.mjs [--frames 75] [--skip 30] [--reps 1] [--limit 6000] [ids...]
+// With --reps, each repetition opens fresh pages, the engines take turns going first, and a RESULT line
+// per project holds every repetition.
 // Real-clock comparison with TurboWarp, one engine at a time so they never share the CPU.
 import { appendFileSync, readFileSync } from 'node:fs';
+import { cpus } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { serve } from '../ref/server.mjs';
 import { corpus, allIds, launch, openProject, parseArgs, median, quantile, round, writeJson, root } from './common.mjs';
@@ -125,7 +128,7 @@ function openWithTimeout(browser, server, engine, id) {
   return Promise.race([pending, timeout]).finally(() => clearTimeout(timer));
 }
 
-async function measure(browser, server, engine, id, { frames, skip }) {
+async function measure(browser, server, engine, id, { frames, skip, limit }) {
   let page;
   const started = Date.now();
   try {
@@ -156,7 +159,7 @@ async function measure(browser, server, engine, id, { frames, skip }) {
       } finally {
         Date.now = realDateNow;
       }
-    }, [frames, PERIOD_MS, LIMIT_MS]);
+    }, [frames, PERIOD_MS, limit]);
     const st = frameStats(raw.cpu, raw.passes, skip);
     const errors = [...opened.errors, ...raw.errors].filter(Boolean).map(e => String(e).slice(0, 500));
     const ok = st.count > 0;
@@ -186,6 +189,8 @@ async function main() {
   const frames = +(opt.frames ?? 75), skip = +(opt.skip ?? 30);
   if (!Number.isInteger(frames) || frames < 1) throw new Error('--frames must be a positive integer');
   if (!Number.isInteger(skip) || skip < 0) throw new Error('--skip must be a non-negative integer');
+  const reps = +(opt.reps ?? 1), limit = +(opt.limit ?? LIMIT_MS);
+  if (!Number.isInteger(reps) || reps < 1) throw new Error('--reps must be a positive integer');
   const ids = pos.length ? pos : opt.group ? corpus[opt.group] : allIds;
   if (!ids?.length) throw new Error('no projects selected');
   const server = await serve();
@@ -195,15 +200,27 @@ async function main() {
     const entries = [];
     for (const id of ids) {
       const title = projectTitle(id);
-      const tw = await measure(browser, server, 'tw', id, { frames, skip });
-      const bw = await measure(browser, server, 'bw', id, { frames, skip });
+      const all = [];
+      for (let rep = 0; rep < reps; rep++) {
+        const got = {};
+        for (const engine of rep % 2 ? ['bw', 'tw'] : ['tw', 'bw']) got[engine] = await measure(browser, server, engine, id, { frames, skip, limit });
+        all.push({ ...got, row: buildReport([{ id, title, ...got }]).rows[0] });
+      }
+      // The repetition in the middle by ratio stands for the project; failed ones go last.
+      const order = [...all].sort((a, b) => (a.row.ratio ?? Infinity) - (b.row.ratio ?? Infinity));
+      const good = order.filter(x => x.row.ok).length;
+      const { tw, bw } = order[good ? Math.floor((good - 1) / 2) : 0];
+      if (reps > 1) console.log('RESULT ' + JSON.stringify({ id, cpu: cpus()[0]?.model, reps: all.map(({ tw, bw, row }) => ({
+        ratio: round(row.ratio, 3), passes: row.usesAllTime, tw: tw.cpuMedian, bw: bw.cpuMedian, twP95: tw.cpuP95, bwP95: bw.cpuP95,
+        twPasses: tw.passesMedian, bwPasses: bw.passesMedian, frames: [tw.counted, bw.counted], errors: [tw.error, bw.error, tw.errors.length, bw.errors.length],
+      })) }));
       entries.push({ id, title, tw, bw });
       console.error(`${id} tw ${tw.ok ? `${fmt(tw.cpuMedian)}ms` : `FAILED ${tw.error}`} bw ${bw.ok ? `${fmt(bw.cpuMedian)}ms` : `FAILED ${bw.error}`}`);
     }
     const report = buildReport(entries);
     const outFile = opt.out ?? `out/real/${ids.length === 1 ? ids[0] : 'all'}.json`;
     writeJson(outFile, {
-      options: { frames, skip, seed: 1, virtual: false, loadTimeoutMs: LOAD_TIMEOUT_MS, limitMs: LIMIT_MS, periodMs: PERIOD_MS, passesThresholdMs: TIME_BOUND_MS },
+      options: { frames, skip, seed: 1, virtual: false, loadTimeoutMs: LOAD_TIMEOUT_MS, limitMs: limit, periodMs: PERIOD_MS, passesThresholdMs: TIME_BOUND_MS },
       summary: report.summary,
       rows: report.rows,
       projects: Object.fromEntries(entries.map(entry => [entry.id, entry])),
