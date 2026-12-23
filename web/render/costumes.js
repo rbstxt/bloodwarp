@@ -6,6 +6,11 @@ import {createTexture, uploadTexture} from './gl.js';
 
 const INDEX_OFFSET = 8;
 const PAD = 2;
+// Images up to this size share pages; larger ones would leave most of a page empty.
+const SHARED_SIZE = 340;
+// Video memory for costume images. Movies can need gigabytes in total but little at a time, so
+// what has not been drawn for longest is dropped and made again if it comes back.
+const TEXTURE_BUDGET = (typeof navigator !== 'undefined' && navigator.deviceMemory >= 8 ? 512 : 256) * 0x100000;
 
 const MISSING = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40"><rect x="1" y="1" width="38" height="38" fill="#ddd" stroke="#999"/><path d="M10 10 30 30M30 10 10 30" stroke="#999"/></svg>');
 
@@ -20,7 +25,9 @@ class AtlasPage {
         this.size = size;
         this.texture = createTexture(gl, size, size, gl.LINEAR);
         this.free = [{x: 0, y: 0, w: size, h: size}];
-        this.used = 0;
+        this.bytes = size * size * 4;
+        this.lastUse = 0;
+        this.variants = [];
     }
     find (w, h) {
         let best = -1, bestX = 0, bestY = 0, bestShort = Infinity, bestLong = Infinity;
@@ -68,7 +75,6 @@ class AtlasPage {
             if (!contained && a.w > 0 && a.h > 0) pruned.push(a);
         }
         this.free = pruned;
-        this.used += w * h;
         return placed;
     }
 }
@@ -78,7 +84,6 @@ class TextureAtlas {
         this.gl = gl;
         this.pageSize = pageSize;
         this.pages = [];
-        this.entries = new Map();
         this.padCanvas = document.createElement('canvas');
     }
     _paddedSource (source, w, h) {
@@ -101,12 +106,11 @@ class TextureAtlas {
         }
         return canvas;
     }
-    insert (key, source, w, h) {
-        if (this.entries.has(key)) return this.entries.get(key);
+    insert (source, w, h) {
         w = Math.max(1, Math.floor(w));
         h = Math.max(1, Math.floor(h));
         const cellW = w + PAD * 2, cellH = h + PAD * 2;
-        if (cellW > this.pageSize || cellH > this.pageSize) return null;
+        if (w > SHARED_SIZE || h > SHARED_SIZE) return null;
         let page = null, spot = null;
         for (const candidate of this.pages) {
             spot = candidate.find(cellW, cellH);
@@ -123,8 +127,7 @@ class TextureAtlas {
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
         gl.texSubImage2D(gl.TEXTURE_2D, 0, spot.x, spot.y, gl.RGBA, gl.UNSIGNED_BYTE, this._paddedSource(source, w, h));
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-        const entry = {
-            texture: page.texture,
+        return {
             page,
             x: spot.x + PAD,
             y: spot.y + PAD,
@@ -135,8 +138,6 @@ class TextureAtlas {
             u1: (spot.x + PAD + w) / this.pageSize,
             v1: (spot.y + PAD + h) / this.pageSize
         };
-        this.entries.set(key, entry);
-        return entry;
     }
 }
 
@@ -179,6 +180,54 @@ export class CostumeStore {
         this.maxTextureDimension = maxTextureDimension;
         this.costumes = [];
         this.atlas = new TextureAtlas(gl, 1024);
+        // Everything that owns a texture: shared pages and single large images.
+        this.holders = new Set();
+        this.bytes = 0;
+        this.time = 0;
+        this.canvas = document.createElement('canvas');
+    }
+
+    // Pictures drawn since the last call may still be waiting in a batch, so they are kept.
+    nextPass () { this.time++; }
+
+    _store (costume, level, source, width, height, mipScale) {
+        const entry = this.atlas.insert(source, width, height);
+        let holder = entry && entry.page;
+        if (!holder) {
+            const texture = createTexture(this.gl, 1, 1);
+            uploadTexture(this.gl, texture, source);
+            holder = {texture, bytes: width * height * 4, lastUse: 0, variants: []};
+        }
+        if (!this.holders.has(holder)) {
+            this.holders.add(holder);
+            this.bytes += holder.bytes;
+        }
+        const variant = {
+            texture: holder.texture, holder, costume, level, width, height, mipScale,
+            // Size of the whole texture, for sampling single texels.
+            textureWidth: entry ? this.atlas.pageSize : width,
+            textureHeight: entry ? this.atlas.pageSize : height,
+            u: entry ? entry.u0 : 0, v: entry ? entry.v0 : 0,
+            uw: entry ? entry.u1 - entry.u0 : 1, vh: entry ? entry.v1 - entry.v0 : 1
+        };
+        holder.variants.push(variant);
+        holder.lastUse = this.time;
+        costume.variants.set(level, variant);
+        if (this.bytes > TEXTURE_BUDGET) this._evict();
+        return variant;
+    }
+
+    _evict () {
+        const old = [...this.holders].filter(holder => holder.lastUse < this.time).sort((a, b) => a.lastUse - b.lastUse);
+        for (const holder of old) {
+            if (this.bytes <= TEXTURE_BUDGET * 0.8) break;
+            this.gl.deleteTexture(holder.texture);
+            for (const variant of holder.variants) variant.costume.variants.delete(variant.level);
+            const page = this.atlas.pages.indexOf(holder);
+            if (page !== -1) this.atlas.pages.splice(page, 1);
+            this.holders.delete(holder);
+            this.bytes -= holder.bytes;
+        }
     }
 
     async addCostume (globalId, {bytes, dataFormat, cx, cy, res = 1}) {
@@ -222,11 +271,10 @@ export class CostumeStore {
             pixelHeight,
             source: image,
             variants: new Map(),
-            silhouettes: new Map(),
+            silhouette: new Silhouette(),
             maxTextureScale: 1
         };
-        costume.silhouettes.set(0, new Silhouette());
-        costume.silhouettes.get(0).update(image);
+        costume.silhouette.update(image);
         return costume;
     }
 
@@ -252,7 +300,8 @@ export class CostumeStore {
             source: new Image(),
             imageLoaded: false,
             variants: new Map(),
-            silhouettes: new Map(),
+            silhouette: null,
+            silhouetteScale: 0,
             largestMIPScale: 0,
             maxTextureScale
         };
@@ -264,15 +313,13 @@ export class CostumeStore {
         return costume;
     }
 
+    // The canvas is shared: use the picture before the next call.
     _rasterizeSvgMIP (costume, mipScale) {
-        const width = costume.width * mipScale;
-        const height = costume.height * mipScale;
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
+        const canvas = this.canvas;
+        canvas.width = costume.width * mipScale;
+        canvas.height = costume.height * mipScale;
         if (canvas.width <= 0 || canvas.height <= 0 || costume.source.naturalWidth <= 0 || costume.source.naturalHeight <= 0) return null;
         const context = canvas.getContext('2d');
-        context.clearRect(0, 0, canvas.width, canvas.height);
         context.setTransform(mipScale, 0, 0, mipScale, 0, 0);
         context.drawImage(costume.source, 0, 0);
         return canvas;
@@ -280,69 +327,45 @@ export class CostumeStore {
 
     variantFor (costume, scaleX = 100, scaleY = 100) {
         if (!costume) return null;
-        if (costume.type === 'bitmap') {
-            let variant = costume.variants.get(0);
-            if (!variant) {
-                const source = costume.source;
-                const entry = this.atlas.insert(`${costume.id}:0`, source, costume.pixelWidth, costume.pixelHeight);
-                let texture;
-                if (entry) texture = entry.texture;
-                else {
-                    texture = createTexture(this.gl, 1, 1);
-                    uploadTexture(this.gl, texture, source);
-                }
-                variant = {entry, texture, width: costume.pixelWidth, height: costume.pixelHeight, mipScale: 1};
-                if (!entry) variant.ownTexture = texture;
-                costume.variants.set(0, variant);
-            }
+        let level = 0;
+        if (costume.type !== 'bitmap') {
+            const scaleMax = Math.max(Math.abs(scaleX), Math.abs(scaleY));
+            const requestedScale = Math.min(scaleMax / 100, costume.maxTextureScale);
+            level = Math.max(Math.ceil(Math.log2(requestedScale)) + INDEX_OFFSET, 0);
+        }
+        const variant = costume.variants.get(level);
+        if (variant) {
+            variant.holder.lastUse = this.time;
             return variant;
         }
+        if (costume.type === 'bitmap') return this._store(costume, 0, costume.source, costume.pixelWidth, costume.pixelHeight, 1);
 
-        const scaleMax = Math.max(Math.abs(scaleX), Math.abs(scaleY));
-        const requestedScale = Math.min(scaleMax / 100, costume.maxTextureScale);
-        const mipLevel = Math.max(Math.ceil(Math.log2(requestedScale)) + INDEX_OFFSET, 0);
-        let variant = costume.variants.get(mipLevel);
-        if (!variant) {
-            if (!costume.imageLoaded || (costume.emptyMips && costume.emptyMips.has(mipLevel))) return null;
-            const mipScale = Math.pow(2, mipLevel - INDEX_OFFSET);
-            const canvas = this._rasterizeSvgMIP(costume, mipScale);
-            if (!canvas) {
-                // Less than a pixel at this scale. Remember it: queries ask again for every pixel.
-                (costume.emptyMips ||= new Set()).add(mipLevel);
-                return null;
-            }
-            const key = `${costume.id}:${mipLevel}`;
-            const entry = this.atlas.insert(key, canvas, canvas.width, canvas.height);
-            let texture = entry && entry.texture;
-            if (!entry) {
-                texture = createTexture(this.gl, 1, 1);
-                uploadTexture(this.gl, texture, canvas);
-            }
-            variant = {entry, texture, width: canvas.width, height: canvas.height, mipScale, canvas};
-            if (!entry) variant.ownTexture = texture;
-            costume.variants.set(mipLevel, variant);
-            if (mipScale > costume.largestMIPScale) {
-                const silhouette = new Silhouette();
-                silhouette.update(canvas);
-                costume.silhouettes.set(mipLevel, silhouette);
-                costume.largestMIPScale = mipScale;
-                costume.largestMIPLevel = mipLevel;
-            }
+        if (!costume.imageLoaded || (costume.emptyMips && costume.emptyMips.has(level))) return null;
+        const mipScale = Math.pow(2, level - INDEX_OFFSET);
+        const canvas = this._rasterizeSvgMIP(costume, mipScale);
+        if (!canvas) {
+            // Less than a pixel at this scale. Remember it: queries ask again for every pixel.
+            (costume.emptyMips ||= new Set()).add(level);
+            return null;
         }
-        return variant;
+        costume.largestMIPScale = Math.max(costume.largestMIPScale, mipScale);
+        return this._store(costume, level, canvas, canvas.width, canvas.height, mipScale);
     }
 
+    // As in SVGSkin, the outline comes from the largest picture made so far. It is read from the
+    // picture only when a project asks, because most costumes are only ever drawn.
     silhouetteFor (costume, scaleX = 100, scaleY = 100) {
-        if (!costume) return null;
-        if (costume.type === 'bitmap') return costume.silhouettes.get(0);
-        // Asking for the texture may make a larger, better silhouette. Without one the last silhouette stays.
+        if (!costume || costume.type === 'bitmap') return costume ? costume.silhouette : null;
         this.variantFor(costume, scaleX, scaleY);
-        let level = costume.largestMIPLevel;
-        if (level === undefined) {
-            // The variant may have existed without becoming the largest MIP in unusual scale order.
-            level = [...costume.silhouettes.keys()][0];
+        const scale = costume.largestMIPScale;
+        if (scale && costume.silhouetteScale !== scale) {
+            const canvas = this._rasterizeSvgMIP(costume, scale);
+            costume.silhouette = new Silhouette();
+            costume.silhouette.update(canvas);
+            costume.silhouette.unlazy();
+            costume.silhouetteScale = scale;
         }
-        return costume.silhouettes.get(level) || null;
+        return costume.silhouette;
     }
 
     useNearest (costume, scaleX, scaleY, direction, effectsMask) {
@@ -354,14 +377,10 @@ export class CostumeStore {
     }
 
     dispose () {
-        const gl = this.gl;
-        for (const page of this.atlas.pages) gl.deleteTexture(page.texture);
-        for (const costume of this.costumes) {
-            if (!costume) continue;
-            for (const variant of costume.variants.values()) if (variant.ownTexture) gl.deleteTexture(variant.ownTexture);
-        }
-        this.costumes = [];
-        this.atlas.entries.clear();
+        for (const holder of this.holders) this.gl.deleteTexture(holder.texture);
+        this.holders.clear();
         this.atlas.pages.length = 0;
+        this.bytes = 0;
+        this.costumes = [];
     }
 }

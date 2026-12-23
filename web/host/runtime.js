@@ -36,6 +36,7 @@ export class HostRuntime {
         this.fencing = this.config.fencing !== false;
         this.miscLimits = this.config.miscLimits !== false;
         this.errors = [];
+        this.pictureChanged = true;
 
         this.ioPtr = rt.rt_io() >>> 0;
         this.cmdPtr = rt.rt_cmd() >>> 0;
@@ -138,6 +139,7 @@ export class HostRuntime {
         return this.values.readI32(this.ioPtr + 20) !== 0;
     }
     set redrawRequested (value) {
+        if (value) this.pictureChanged = true;
         this.values.writeI32(this.ioPtr + 20, value ? 1 : 0);
     }
     requestRedraw () { this.redrawRequested = true; }
@@ -427,8 +429,17 @@ export class HostRuntime {
         for (const target of this.targets) this.values.writeI32(target.ptr + TargetOffset.dirty, 0);
     }
 
+    // Movies often hold a picture for many frames; drawing it again would only cost GPU time.
+    needsDraw () {
+        this.syncVisualRedraw();
+        if (this.pictureChanged || !this.renderer || this.renderer.stale !== false) return true;
+        for (const target of this.targets) if (this.values.readI32(target.ptr + TargetOffset.dirty)) return true;
+        return false;
+    }
+
     drawFrame () {
         if (!this.renderer) return;
+        this.pictureChanged = false;
         // With interpolation the picture is drawn between steps; only the pen has to keep up here.
         if (this.deferDraw) this.renderer.flushPen(this.memory, this.cmdPtr);
         else if (this.renderer.drawFrame) this.renderer.drawFrame(this.memory, this.cmdPtr, this.targetPointersBackToFront());
@@ -457,7 +468,7 @@ export class HostRuntime {
         const doneThreads = this.scheduler.stepThreads();
         this.flushPendingMemoryFrees();
         if (this.monitors && this.monitors.update) this.monitors.update();
-        this.drawFrame();
+        if (this.needsDraw()) this.drawFrame();
         if (this.rt.rt_gc_maybe) {
             this.values.refresh();
             this.rt.rt_gc_maybe();

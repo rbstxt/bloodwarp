@@ -6,7 +6,7 @@ const br = await launch();
 for (const id of ids) {
   const page = await br.newPage({ viewport: { width: 480, height: 360 } }); page.on('pageerror', e => console.log('ERR', String(e).slice(0, 200)));
   await page.goto(`http://127.0.0.1:${s.address().port}/${page0}`); await page.evaluate(id => ref.load(id, { virtual: true }), id);
-  await page.evaluate(() => { ref.flag(); ref.step(20); ref.key(' ', true); ref.mouse(240, 180, true); ref.step(4); ref.key(' ', false); ref.mouse(240, 180, false); });
+  await page.evaluate(async () => { ref.flag(); await ref.step(20); ref.key(' ', true); ref.mouse(240, 180, true); await ref.step(4); ref.key(' ', false); ref.mouse(240, 180, false); });
   await page.evaluate(k => ref.step(k, { budget: 8000 }), +warm);
   const c = await page.context().newCDPSession(page); await c.send('Profiler.enable'); await c.send('Profiler.setSamplingInterval', { interval: 200 }); await c.send('Profiler.start');
   const r = await page.evaluate(k => ref.step(k, { budget: 5000 }), +n); const { profile } = await c.send('Profiler.stop');

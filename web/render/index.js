@@ -1,6 +1,7 @@
 // MPL-2.0. WebGL renderer behaviour ported from TurboWarp scratch-render.
+import {findCover, moveBox} from './cover.js';
 import {tightBounds} from './hull.js';
-import {ortho, IDENTITY4, Affine, computeDrawableAffine, moveDrawableAffine, aabbFromAffine, Bounds} from './math.js';
+import {ortho, Affine, computeDrawableAffine, moveDrawableAffine, aabbFromAffine, Bounds} from './math.js';
 import {EFFECT_NAMES, convertEffects, effectMask, transformColor, transformPoint} from './effects.js';
 import {CostumeStore} from './costumes.js';
 import {BubbleStore} from './bubbles.js';
@@ -9,68 +10,62 @@ import {createProgram, spriteSources, uniformLocations, createTexture, setTextur
 
 const FLOATS_PER_LINE = 10;
 const LINE_CAP_FLOATS = 65536;
-const INSTANCE_STRIDE = 40;
-const INSTANCE_CAPACITY = 26214; // a little over 1M floats, enough for the movie-project workloads
+const INSTANCE_STRIDE = 32;
+const INSTANCE_CAPACITY = 8192;
 const BG = [1, 1, 1, 1];
 
-const INSTANCED_VERT = `precision mediump float;
-uniform mat4 u_projectionMatrix;
-attribute vec2 a_position;
-attribute vec2 a_texCoord;
-attribute vec4 a_modelA;
-attribute vec2 a_modelB;
-attribute vec4 a_uvRect;
-attribute vec4 a_fx0;
-attribute vec3 a_fx1;
-attribute vec4 a_misc;
-attribute vec4 a_ortho;
-attribute vec4 a_viewport;
-attribute vec4 a_flags0;
-attribute vec4 a_flags1;
-varying vec2 v_texCoord;
-varying vec4 v_uvRect;
-varying vec4 v_fx0;
-varying vec3 v_fx1;
-varying vec4 v_misc;
-varying vec2 v_clipNdc;
-varying vec4 v_flags0;
-varying vec4 v_flags1;
+const INSTANCED_VERT = `#version 300 es
+precision highp float;
+in vec2 a_texCoord;
+in vec4 a_modelA;
+in vec2 a_modelB;
+in vec4 a_uvRect;
+in vec4 a_fx0;
+in vec4 a_fx1;
+in vec2 a_skinSize;
+in vec4 a_place;
+in vec4 a_texture;
+in vec4 a_part;
+out vec2 v_texCoord;
+flat out vec4 v_uvRect;
+flat out vec4 v_fx1;
+flat out vec4 v_texture;
+#ifdef EFFECTS
+flat out vec4 v_fx0;
+flat out vec2 v_skinSize;
+#endif
 void main() {
-    vec2 world = vec2(
-        a_modelA.x * a_position.x + a_modelA.z * a_position.y + a_modelB.x,
-        a_modelA.y * a_position.x + a_modelA.w * a_position.y + a_modelB.y
-    );
-    vec2 preViewport = vec2(
-        a_ortho.x * world.x + a_ortho.y,
-        a_ortho.z * world.y + a_ortho.w
-    );
-    vec2 positioned = vec2(
-        a_viewport.x * preViewport.x + a_viewport.y,
-        a_viewport.z * preViewport.y + a_viewport.w
-    );
-    gl_Position = u_projectionMatrix * vec4(positioned, 0.0, 1.0);
-    v_texCoord = a_texCoord;
+    // Only the part of the costume that shows. Texture x runs against stage x.
+    vec2 at = mix(a_part.xy, a_part.zw, a_texCoord);
+    vec2 corner = vec2(0.5 - at.x, at.y - 0.5);
+    vec2 world = a_modelA.xy * corner.x + a_modelA.zw * corner.y + a_modelB;
+    gl_Position = vec4(world * a_place.xy + a_place.zw, 0.0, 1.0);
+    v_texCoord = at;
     v_uvRect = a_uvRect;
-    v_fx0 = a_fx0;
     v_fx1 = a_fx1;
-    v_misc = a_misc;
-    v_clipNdc = preViewport;
-    v_flags0 = a_flags0;
-    v_flags1 = a_flags1;
+    v_texture = a_texture;
+#ifdef EFFECTS
+    v_fx0 = a_fx0;
+    v_skinSize = a_skinSize;
+#endif
 }`;
 
-const INSTANCED_FRAG = `precision mediump float;
-uniform sampler2D u_skin;
-uniform sampler2D u_skinNearest;
-varying vec2 v_texCoord;
-varying vec4 v_uvRect;
-varying vec4 v_fx0;
-varying vec3 v_fx1;
-varying vec4 v_misc;
-varying vec2 v_clipNdc;
-varying vec4 v_flags0;
-varying vec4 v_flags1;
+// Two programs: most sprites have no effect but ghost and brightness, and those must stay cheap,
+// since movie projects cover the stage many times over in one frame.
+const INSTANCED_FRAG = `#version 300 es
+precision highp float;
+uniform sampler2D u_skins[16];
+in vec2 v_texCoord;
+flat in vec4 v_texture; // slot, unused, texture size
+flat in vec4 v_uvRect;
+flat in vec4 v_fx1; // mosaic, brightness, ghost, mask
+#ifdef EFFECTS
+flat in vec4 v_fx0; // color, fisheye, whirl, pixelate
+flat in vec2 v_skinSize;
+#endif
+out vec4 color;
 const float epsilon = 1e-3;
+#ifdef EFFECTS
 vec3 convertRGB2HSV(vec3 rgb) {
     const vec4 hueOffsets = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
     vec4 temp1 = rgb.b > rgb.g ? vec4(rgb.bg, hueOffsets.wz) : vec4(rgb.gb, hueOffsets.xy);
@@ -91,54 +86,70 @@ vec3 convertHSV2RGB(vec3 hsv) {
     float c = hsv.z * hsv.y;
     return rgb * c + hsv.z - c;
 }
+#endif
 const vec2 kCenter = vec2(0.5, 0.5);
-void main() {
-    if (v_misc.w > 0.5 && (abs(v_clipNdc.x) > 1.0 || abs(v_clipNdc.y) > 1.0)) discard;
-    vec2 texcoord0 = v_texCoord;
-    if (v_flags1.x > 0.5) texcoord0 = fract(v_fx1.x * texcoord0);
-    if (v_flags0.w > 0.5) {
-        vec2 pixelTexelSize = v_misc.yz / v_fx0.w;
-        texcoord0 = (floor(texcoord0 * pixelTexelSize) + kCenter) / pixelTexelSize;
+vec4 skin(vec2 uv) {
+    switch (int(v_texture.x)) {
+${Array.from({length: 16}, (_, i) => `    case ${i}: return textureLod(u_skins[${i}], uv, 0.0);`).join('\n')}
     }
-    if (v_flags0.z > 0.5) {
+    return vec4(0.0);
+}
+void main() {
+    int mask = int(v_fx1.w);
+    vec2 at = v_texCoord;
+#ifdef EFFECTS
+    if ((mask & 16) != 0) at = fract(v_fx1.x * at);
+    if ((mask & 8) != 0) {
+        vec2 pixelTexelSize = v_skinSize / v_fx0.w;
+        at = (floor(at * pixelTexelSize) + kCenter) / pixelTexelSize;
+    }
+    if ((mask & 4) != 0) {
         const float kRadius = 0.5;
-        vec2 offset = texcoord0 - kCenter;
-        float offsetMagnitude = length(offset);
-        float whirlFactor = max(1.0 - (offsetMagnitude / kRadius), 0.0);
+        vec2 offset = at - kCenter;
+        float whirlFactor = max(1.0 - (length(offset) / kRadius), 0.0);
         float whirlActual = v_fx0.z * whirlFactor * whirlFactor;
         float sinWhirl = sin(whirlActual);
         float cosWhirl = cos(whirlActual);
-        mat2 rotationMatrix = mat2(cosWhirl, -sinWhirl, sinWhirl, cosWhirl);
-        texcoord0 = rotationMatrix * offset + kCenter;
+        at = mat2(cosWhirl, -sinWhirl, sinWhirl, cosWhirl) * offset + kCenter;
     }
-    if (v_flags0.y > 0.5) {
-        vec2 vec = (texcoord0 - kCenter) / kCenter;
+    if ((mask & 2) != 0) {
+        vec2 vec = (at - kCenter) / kCenter;
         float vecLength = length(vec);
         float r = pow(min(vecLength, 1.0), v_fx0.y) * max(1.0, vecLength);
-        vec2 unit = vec / vecLength;
-        texcoord0 = kCenter + r * unit * kCenter;
+        at = kCenter + r * (vec / vecLength) * kCenter;
     }
-    vec2 uv = v_uvRect.xy + texcoord0 * v_uvRect.zw;
-    uv = clamp(uv, v_uvRect.xy, v_uvRect.xy + v_uvRect.zw);
-    if (v_flags1.w > 0.5) gl_FragColor = texture2D(u_skinNearest, uv);
-    else gl_FragColor = texture2D(u_skin, uv);
-    if (v_flags0.x > 0.5 || v_flags1.y > 0.5) {
-        gl_FragColor.rgb = clamp(gl_FragColor.rgb / (gl_FragColor.a + epsilon), 0.0, 1.0);
-        if (v_flags0.x > 0.5) {
-            vec3 hsv = convertRGB2HSV(gl_FragColor.xyz);
+#endif
+    vec2 uv = clamp(v_uvRect.xy + at * v_uvRect.zw, v_uvRect.xy, v_uvRect.xy + v_uvRect.zw);
+    if ((mask & 128) != 0) { // nearest: the middle of a texel is that texel alone
+        vec2 size = v_texture.zw;
+        uv = (min(floor(uv * size), size * (v_uvRect.xy + v_uvRect.zw) - 0.5) + kCenter) / size;
+    }
+    color = skin(uv);
+    if ((mask & 33) != 0) {
+        color.rgb = clamp(color.rgb / (color.a + epsilon), 0.0, 1.0);
+#ifdef EFFECTS
+        if ((mask & 1) != 0) {
+            vec3 hsv = convertRGB2HSV(color.xyz);
             const float minLightness = 0.11 / 2.0;
             const float minSaturation = 0.09;
             if (hsv.z < minLightness) hsv = vec3(0.0, 1.0, minLightness);
             else if (hsv.y < minSaturation) hsv = vec3(0.0, minSaturation, hsv.z);
             hsv.x = mod(hsv.x + v_fx0.x, 1.0);
             if (hsv.x < 0.0) hsv.x += 1.0;
-            gl_FragColor.rgb = convertHSV2RGB(hsv);
+            color.rgb = convertHSV2RGB(hsv);
         }
-        if (v_flags1.y > 0.5) gl_FragColor.rgb = clamp(gl_FragColor.rgb + vec3(v_fx1.y), vec3(0), vec3(1));
-        gl_FragColor.rgb *= gl_FragColor.a + epsilon;
+#endif
+        if ((mask & 32) != 0) color.rgb = clamp(color.rgb + vec3(v_fx1.y), vec3(0), vec3(1));
+        color.rgb *= color.a + epsilon;
     }
-    if (v_flags1.z > 0.5) gl_FragColor *= v_fx1.z;
+    color *= v_fx1.z;
 }`;
+// Textures one draw can read from.
+const TEXTURE_SLOTS = 16;
+const WHOLE = [0, 0, 1, 1];
+const MOVING_EFFECTS = 6; // fisheye, whirl
+const SCATTERING_EFFECTS = 24; // pixelate, mosaic: any part can show anywhere
+const HEAVY_EFFECTS = 31; // color, fisheye, whirl, pixelate, mosaic
 
 const colorMatches = (a, b, offset = 0) => (
     (a[0] & 0b11111000) === (b[offset + 0] & 0b11111000) &&
@@ -187,9 +198,13 @@ class Renderer {
         this._color = new Uint8ClampedArray(4);
         this._blend = new Uint8ClampedArray(4);
         this._local = [0, 0];
-        this._uv = [0, 0, 1, 1];
-        this._stampOrtho = [0, 0, 0, 0];
-        this._stampViewport = [0, 0, 0, 0];
+        this.fences = [];
+        this.batchCount = 0;
+        this.batchMask = 0;
+        this.batchTextures = [];
+        this.boundTextures = [];
+        // Set when something other than the project changed the picture: a new size, bubble or image.
+        this.stale = true;
         this._quadModel = new Float32Array(16);
         this._quadUniforms = new Map();
         this._programs = new Map();
@@ -206,9 +221,6 @@ class Renderer {
         gl.disable(gl.DEPTH_TEST);
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-        this.nearestSampler = gl.createSampler();
-        gl.samplerParameteri(this.nearestSampler, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.samplerParameteri(this.nearestSampler, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
 
         // Shared quad geometry, exactly matching scratch-render's position/texture-coordinate pairs.
         const quad = new Float32Array([
@@ -250,12 +262,11 @@ class Renderer {
         attr(3, 2, 4);  // model m12,m13
         attr(4, 4, 6);  // uv origin+size
         attr(5, 4, 10); // color fisheye whirl pixelate
-        attr(6, 3, 14); // mosaic brightness ghost
-        attr(7, 4, 17); // effect bitmask, logical skin width/height, clip enable
-        attr(8, 4, 21); // stamp orthographic projection scaleX,transX,scaleY,transY
-        attr(9, 4, 25); // stamp viewport transform scaleX,transX,scaleY,transY
-        attr(10, 4, 32); // color,fisheye,whirl,pixelate active flags
-        attr(11, 4, 36); // mosaic,brightness,ghost,nearest active flags
+        attr(6, 4, 14); // mosaic brightness ghost, effect bits (128: nearest)
+        attr(7, 2, 18); // logical skin width/height
+        attr(8, 4, 20); // scale and offset from stage to clip space
+        attr(9, 4, 24); // texture slot and size
+        attr(10, 4, 28); // part of the costume to draw
         gl.bindVertexArray(null);
 
         // Pen line geometry and attributes.
@@ -287,21 +298,14 @@ class Renderer {
         gl.vertexAttribDivisor(4, 1);
         gl.bindVertexArray(null);
 
-        this.instanceProgram = createProgram(gl, INSTANCED_VERT, INSTANCED_FRAG, {
-            a_position: 0,
-            a_texCoord: 1,
-            a_modelA: 2,
-            a_modelB: 3,
-            a_uvRect: 4,
-            a_fx0: 5,
-            a_fx1: 6,
-            a_misc: 7,
-            a_ortho: 8,
-            a_viewport: 9,
-            a_flags0: 10,
-            a_flags1: 11
+        this.instancePrograms = ['', '#define EFFECTS\n'].map(define => {
+            const program = createProgram(gl, ...[INSTANCED_VERT, INSTANCED_FRAG].map(source => source.replace('es\n', `es\n${define}`)), {
+                a_texCoord: 1, a_modelA: 2, a_modelB: 3, a_uvRect: 4, a_fx0: 5, a_fx1: 6, a_skinSize: 7, a_place: 8, a_texture: 9, a_part: 10
+            });
+            gl.useProgram(program);
+            gl.uniform1iv(gl.getUniformLocation(program, 'u_skins'), Array.from({length: TEXTURE_SLOTS}, (_, i) => i));
+            return program;
         });
-        this.instanceUniforms = uniformLocations(gl, this.instanceProgram, ['u_projectionMatrix', 'u_skin', 'u_skinNearest']);
         this.lineScaleData = new Float32Array(LINE_CAP_FLOATS);
     }
 
@@ -358,6 +362,7 @@ class Renderer {
     }
 
     _setHQ (hq, initial = false) {
+        this.stale = true;
         const oldTexture = this.penTexture;
         const oldFramebuffer = this.penFramebuffer;
         const oldQuality = this.penQuality;
@@ -405,6 +410,7 @@ class Renderer {
     }
 
     resize (width, height) {
+        this.stale = true;
         const ratio = window.devicePixelRatio || 1;
         const newWidth = Math.round(width * ratio);
         const newHeight = Math.round(height * ratio);
@@ -420,6 +426,7 @@ class Renderer {
     }
 
     setBubble (targetPtr, text, isThink) {
+        this.stale = true;
         this.bubbles.setBubble(targetPtr, text, isThink);
     }
 
@@ -447,6 +454,7 @@ class Renderer {
         const runsPtr = v.u32[(ci + 6)];
         const runCount = v.u32[(ci + 7)];
         if (!runCount && !v.i32[(ci + 9)]) return;
+        this.costumes.nextPass();
         const gl = this.gl;
         if (v.i32[(ci + 9)]) {
             gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFramebuffer);
@@ -568,6 +576,7 @@ class Renderer {
             direction = 90;
             sx = (state.direction < 0 ? -1 : 1) * state.size;
         }
+        state.costume = costume;
         state.renderDirection = direction;
         state.scaleX = sx;
         state.scaleY = sy;
@@ -585,72 +594,84 @@ class Renderer {
         return state;
     }
 
-    _writeInstance (offset, affine, uv, fx, mask, skinW, skinH, clip, orthoData, viewport) {
-        const d = this.instanceData;
-        d[offset] = affine.m0; d[offset + 1] = affine.m1; d[offset + 2] = affine.m4; d[offset + 3] = affine.m5;
-        d[offset + 4] = affine.m12; d[offset + 5] = affine.m13;
-        d[offset + 6] = uv[0]; d[offset + 7] = uv[1]; d[offset + 8] = uv[2]; d[offset + 9] = uv[3];
-        d[offset + 10] = fx[0]; d[offset + 11] = fx[1]; d[offset + 12] = fx[2]; d[offset + 13] = fx[3];
-        d[offset + 14] = fx[4]; d[offset + 15] = fx[5]; d[offset + 16] = fx[6];
-        d[offset + 17] = mask;
-        d[offset + 18] = skinW; d[offset + 19] = skinH;
-        d[offset + 20] = clip ? 1 : 0;
-        if (orthoData) {
-            d[offset + 21] = orthoData[0]; d[offset + 22] = orthoData[1]; d[offset + 23] = orthoData[2]; d[offset + 24] = orthoData[3];
-        } else {
-            d[offset + 21] = 1; d[offset + 22] = 0; d[offset + 23] = 1; d[offset + 24] = 0;
+    // Adds the visible parts of one picture to the batch.
+    _addInstance (state, scaleX, scaleY, offsetX, offsetY) {
+        // Too faint to change any 8-bit color, wherever it lands.
+        if (state.fx[6] < 0.0019) return;
+        const {costume, bounds} = state;
+        let parts = WHOLE;
+        if ((state.mask & SCATTERING_EFFECTS) === 0 && bounds.width * bounds.height > 4000) {
+            // Examining a costume costs about as much as drawing it a few times.
+            if (costume.cover) parts = this._visibleParts(state, costume);
+            else if ((costume.uses = (costume.uses || 0) + 1) > 6) costume.cover = findCover(costume);
         }
-        if (viewport) {
-            d[offset + 25] = viewport[0]; d[offset + 26] = viewport[1]; d[offset + 27] = viewport[2]; d[offset + 28] = viewport[3];
-        } else {
-            d[offset + 25] = 1; d[offset + 26] = 0; d[offset + 27] = 1; d[offset + 28] = 0;
-        }
-        for (let bit = 0; bit < 7; bit++) d[offset + 32 + bit] = (mask & (1 << bit)) ? 1 : 0;
-        d[offset + 39] = (mask & 128) ? 1 : 0;
+        for (let i = 0; i < parts.length; i += 4) this._addPart(state, parts, i, scaleX, scaleY, offsetX, offsetY);
     }
 
-    _uvForVariant (variant) {
-        const uv = this._uv;
-        const entry = variant.entry;
-        if (!entry) {
-            uv[0] = 0; uv[1] = 0; uv[2] = 1; uv[3] = 1;
-        } else {
-            uv[0] = entry.u0; uv[1] = entry.v0;
-            uv[2] = entry.u1 - entry.u0; uv[3] = entry.v1 - entry.v0;
+    _visibleParts (state, costume) {
+        const {cover} = costume;
+        if ((state.mask & MOVING_EFFECTS) === 0) return state.renderDirection % 90 === 0 ? cover.cells : cover.box;
+        const fisheye = state.fx[1], whirl = state.fx[2];
+        if (fisheye < 0.05) return WHOLE;
+        if (!cover.moved || cover.fisheye !== fisheye || cover.whirl !== whirl) {
+            cover.moved = moveBox(cover.box, fisheye, whirl !== 0);
+            cover.fisheye = fisheye;
+            cover.whirl = whirl;
         }
-        return uv;
+        return cover.moved;
     }
 
-    _flushInstances (count, texture, nearest, projection, textureWidth = 1024, textureHeight = 1024) {
+    // Pictures from up to TEXTURE_SLOTS textures go out in one draw.
+    _addPart (state, parts, part, scaleX, scaleY, offsetX, offsetY) {
+        const {affine, fx, costume, variant} = state, textures = this.batchTextures;
+        let slot = textures.indexOf(variant.texture);
+        if (slot === -1) {
+            if (textures.length === TEXTURE_SLOTS) this._flushInstances();
+            slot = textures.push(variant.texture) - 1;
+        }
+        const mask = state.mask | (state.nearest ? 128 : 0);
+        this.batchMask |= mask;
+        const d = this.instanceData, at = this.batchCount++ * INSTANCE_STRIDE;
+        d[at] = affine.m0; d[at + 1] = affine.m1; d[at + 2] = affine.m4; d[at + 3] = affine.m5;
+        d[at + 4] = affine.m12; d[at + 5] = affine.m13;
+        d[at + 6] = variant.u; d[at + 7] = variant.v; d[at + 8] = variant.uw; d[at + 9] = variant.vh;
+        d[at + 10] = fx[0]; d[at + 11] = fx[1]; d[at + 12] = fx[2]; d[at + 13] = fx[3];
+        d[at + 14] = fx[4]; d[at + 15] = fx[5]; d[at + 16] = fx[6]; d[at + 17] = mask;
+        d[at + 18] = costume.width; d[at + 19] = costume.height;
+        d[at + 20] = scaleX; d[at + 21] = scaleY; d[at + 22] = offsetX; d[at + 23] = offsetY;
+        d[at + 24] = slot; d[at + 26] = variant.textureWidth; d[at + 27] = variant.textureHeight;
+        d[at + 28] = parts[part]; d[at + 29] = parts[part + 1]; d[at + 30] = parts[part + 2]; d[at + 31] = parts[part + 3];
+        if (this.batchCount === INSTANCE_CAPACITY) this._flushInstances();
+    }
+
+    _flushInstances () {
+        const count = this.batchCount, textures = this.batchTextures;
         if (!count) return;
         const gl = this.gl;
-        gl.useProgram(this.instanceProgram);
-        gl.uniformMatrix4fv(this.instanceUniforms.u_projectionMatrix, false, projection);
-        gl.uniform1i(this.instanceUniforms.u_skin, 0);
-        gl.uniform1i(this.instanceUniforms.u_skinNearest, 1);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, texture);
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, texture);
-        gl.bindSampler(1, this.nearestSampler);
+        gl.useProgram(this.instancePrograms[(this.batchMask & HEAVY_EFFECTS) !== 0 ? 1 : 0]);
+        // A slot without a texture of its own still has to hold one that can be read.
+        for (let i = 0; i < TEXTURE_SLOTS; i++) {
+            const texture = textures[i] || textures[0];
+            if (this.boundTextures[i] === texture) continue;
+            gl.activeTexture(gl.TEXTURE0 + i);
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            this.boundTextures[i] = texture;
+        }
         gl.activeTexture(gl.TEXTURE0);
         gl.bindVertexArray(this.instanceVAO);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
-        gl.bufferData(gl.ARRAY_BUFFER, this.instanceData.byteLength, gl.DYNAMIC_DRAW);
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(this.instanceData.buffer, 0, count * INSTANCE_STRIDE));
+        // Only what this draw uses: a buffer of full size costs megabytes on every call.
+        gl.bufferData(gl.ARRAY_BUFFER, this.instanceData, gl.STREAM_DRAW, 0, count * INSTANCE_STRIDE);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
         gl.bindVertexArray(null);
+        this.boundTextures[0] = null; // unit 0 is also used for uploads and the pen
+        this.batchCount = this.batchMask = textures.length = 0;
         this.drawStats.drawCalls++;
     }
 
     _drawStamps (v, stampsPtr, first, count) {
         const state = this._stampState || (this._stampState = this._newTargetState());
         const q = this.penQuality;
-        let batch = 0, batchTexture = null, batchTexW = 1024, batchTexH = 1024;
-        const flush = () => {
-            if (batch) this._flushInstances(batch, batchTexture, false, IDENTITY4, batchTexW, batchTexH);
-            batch = 0;
-        };
         for (let i = 0; i < count; i++) {
             const baseF = (stampsPtr >> 2) + (first + i) * 16;
             const gid = Math.round(v.f32[baseF]);
@@ -695,23 +716,10 @@ class Renderer {
             const txv = ((2 * viewX + viewW) / this.penWidth) - 1;
             const vy = viewH / this.penHeight;
             const tyv = ((2 * viewY + viewH) / this.penHeight) - 1;
-            const a = state.affine;
-            const texture = state.variant.texture;
-            if (batch && texture !== batchTexture) flush();
-            batchTexture = texture;
-            batchTexW = state.variant.entry ? state.variant.entry.page.size : state.variant.width;
-            batchTexH = state.variant.entry ? state.variant.entry.page.size : state.variant.height;
-            const orthoData = this._stampOrtho;
-            orthoData[0] = sx; orthoData[1] = tx; orthoData[2] = sy; orthoData[3] = ty;
-            const viewport = this._stampViewport;
-            viewport[0] = vx; viewport[1] = txv; viewport[2] = vy; viewport[3] = tyv;
-            this._writeInstance(batch * INSTANCE_STRIDE, a, this._uvForVariant(state.variant), state.fx, state.mask | (state.nearest ? 128 : 0),
-                costume.width, costume.height, true, orthoData, viewport);
-            batch++;
+            this._addInstance(state, vx * sx, vy * sy, (vx * tx) + txv, (vy * ty) + tyv);
             this.drawStats.stamps++;
-            if (batch >= INSTANCE_CAPACITY) flush();
         }
-        flush();
+        this._flushInstances();
         if (count) this.penSilDirty = true;
     }
 
@@ -744,6 +752,8 @@ class Renderer {
     }
 
     drawFrame (memory, cmdPtr, targetPtrs) {
+        this.stale = false;
+        this.costumes.nextPass();
         this.drawStats.drawCalls = 0;
         this.drawStats.stamps = 0;
         this.drawStats.lines = 0;
@@ -757,13 +767,8 @@ class Renderer {
         const v = this._memoryViews(memory);
         const fbScaleX = this.canvas.width / this.stageWidth;
         const fbScaleY = this.canvas.height / this.stageHeight;
-        let batch = 0, batchTexture = null, batchTexW = 1024, batchTexH = 1024;
-        const flush = () => {
-            if (batch) this._flushInstances(batch, batchTexture, false, this.projection, batchTexW, batchTexH);
-            batch = 0;
-        };
         const states = this._targetStates || (this._targetStates = []);
-        const noClip = null;
+        const placeX = 2 / this.stageWidth, placeY = 2 / this.stageHeight;
         let stageDrawn = false;
         for (let i = 0; i < targetPtrs.length; i++) {
             const ptr = targetPtrs[i];
@@ -773,14 +778,17 @@ class Renderer {
             if (!costume) continue;
             if (!state.visible && !state.isStage) continue;
             this._prepareCostumeState(state, costume, fbScaleX, fbScaleY);
-            if (!state.variant) continue;
+            if (!state.variant) {
+                // Its image is still decoding: look again next frame.
+                if (costume.imageLoaded === false) this.stale = true;
+                continue;
+            }
             if (state.isStage && !stageDrawn) {
-                flush();
+                this._flushInstances();
                 // The stage belongs below the pen layer, so draw already-collected lower items first,
                 // then the stage, then pen, then continue batching sprites.
-                this._writeInstance(0, state.affine, this._uvForVariant(state.variant), state.fx, state.mask | (state.nearest ? 128 : 0),
-                    costume.width, costume.height, noClip);
-                this._flushInstances(1, state.variant.texture, false, this.projection, state.variant.entry ? state.variant.entry.page.size : state.variant.width, state.variant.entry ? state.variant.entry.page.size : state.variant.height);
+                this._addInstance(state, placeX, placeY, 0, 0);
+                this._flushInstances();
                 this._drawQuad(this.penTexture, this.stageWidth, this.stageHeight, this.stageWidth / 2, this.stageHeight / 2,
                     0, 0, 100, 100, fbScaleX >= 1 && fbScaleY >= 1);
                 stageDrawn = true;
@@ -792,18 +800,9 @@ class Renderer {
                     0, 0, 100, 100, fbScaleX >= 1 && fbScaleY >= 1);
                 stageDrawn = true;
             }
-            const a = state.affine;
-            const texture = state.variant.texture;
-            if (batch && texture !== batchTexture) flush();
-            batchTexture = texture;
-            batchTexW = state.variant.entry ? state.variant.entry.page.size : state.variant.width;
-            batchTexH = state.variant.entry ? state.variant.entry.page.size : state.variant.height;
-            this._writeInstance(batch * INSTANCE_STRIDE, state.affine, this._uvForVariant(state.variant), state.fx, state.mask | (state.nearest ? 128 : 0),
-                costume.width, costume.height, noClip);
-            batch++;
-            if (batch >= INSTANCE_CAPACITY) flush();
+            this._addInstance(state, placeX, placeY, 0, 0);
         }
-        flush();
+        this._flushInstances();
         if (!stageDrawn) {
             this._drawQuad(this.penTexture, this.stageWidth, this.stageHeight, this.stageWidth / 2, this.stageHeight / 2,
                 0, 0, 100, 100, fbScaleX >= 1 && fbScaleY >= 1);
@@ -849,6 +848,21 @@ class Renderer {
             const texture = this.bubbles.textureFor(ptr, scale);
             if (texture) this._drawQuad(texture, layout.width, layout.height, 0, 0, layout.x, layout.y, 100, 100, true);
         }
+    }
+
+    // True while the GPU still has two drawn frames to finish. Going on would only pile up work that
+    // reaches the screen later and later.
+    isBehind () {
+        const gl = this.gl, waiting = this.fences;
+        while (waiting.length && gl.clientWaitSync(waiting[0], 0, 0) !== gl.TIMEOUT_EXPIRED) gl.deleteSync(waiting.shift());
+        return waiting.length >= 2;
+    }
+
+    // Marks the end of a frame for isBehind.
+    submit () {
+        const gl = this.gl;
+        this.fences.push(gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0));
+        gl.flush();
     }
 
     finish () {
@@ -1104,8 +1118,7 @@ class Renderer {
         this.bubbles.dispose();
         for (const program of this._programs.values()) gl.deleteProgram(program);
         gl.deleteProgram(this.lineProgram);
-        gl.deleteProgram(this.instanceProgram);
-        gl.deleteSampler(this.nearestSampler);
+        for (const program of this.instancePrograms) gl.deleteProgram(program);
         gl.deleteTexture(this.penTexture);
         gl.deleteFramebuffer(this.penFramebuffer);
         gl.deleteBuffer(this.quadBuffer);

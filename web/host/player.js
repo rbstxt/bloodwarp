@@ -170,10 +170,13 @@ export class Player {
 
     stepFrame () {
         if (!this.runtime) return 0;
+        // Wait for the GPU instead of running ahead of it, so what is shown stays current.
+        if (this.renderer.isBehind && this.renderer.isBehind()) return 0;
         const a = realNow();
         if (this.interpolator) this.interpolator.remember();
         this.stepTime = a;
         this.runtime.step();
+        if (this.renderer.submit) this.renderer.submit();
         const cpu = realNow() - a;
         this.lastCpu = cpu;
         this.cpuTotal += cpu;
@@ -418,7 +421,7 @@ function installReferenceAPI (player) {
             };
         },
         flag () { this.reseed?.(); player.runtime.greenFlag(); },
-        step (n, {gpu = false, budget = 20000} = {}) {
+        async step (n, {gpu = false, budget = 20000} = {}) {
             const cpu = [], total = [], start = realNow();
             for (let i = 0; i < n; i++) {
                 if (this.t) this.t = Math.floor(this.t / 1000 * 29.7 + 1.0001) * 1000 / 29.7;
@@ -432,6 +435,7 @@ function installReferenceAPI (player) {
                     total.push(realNow() - a);
                 }
                 if (b - start > budget) break;
+                await null;
             }
             return {cpu, total, threads: player.runtime.threads.length};
         },

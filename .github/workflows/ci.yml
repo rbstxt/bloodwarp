@@ -25,7 +25,7 @@ jobs:
       - run: sh build.sh
         env: { BLOOD_CC: clang-20 } # clang 18 cannot read what Blood 0.0.19 writes
       - run: node tests/rt/run.mjs
-      - run: node tests/host/run.mjs
+      - run: sh tools/ref/setup.sh && node tests/host/run.mjs
       - run: node tools/site.mjs
       - uses: actions/upload-artifact@v4
         with: { name: wasm, path: dist, if-no-files-found: error }

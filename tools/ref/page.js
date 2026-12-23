@@ -22,10 +22,10 @@ window.ref = {
     return { fetch_ms: t1 - t0, load_ms: t2 - t1, framerate: rt.frameLoop.framerate, runtimeOptions: rt.runtimeOptions, compilerOptions: rt.compilerOptions, size: [rt.stageWidth, rt.stageHeight], hq: this.render.useHighQualityRender, renderer: (() => { const g = this.render.gl, e = g.getExtension('WEBGL_debug_renderer_info'); return e && g.getParameter(e.UNMASKED_RENDERER_WEBGL); })() };
   },
   flag () { this.reseed?.(); this.vm.greenFlag(); },
-  // n フレーム進める。gpu=true なら毎フレームreadPixelsで完了を待つ
-  step (n, { gpu = false, budget = 20000 } = {}) {
+  // n フレーム進める。フレームの間にPromiseの続きを走らせる（ブロックの待ちが解けるように）。gpu=true なら毎フレームreadPixelsで完了を待つ
+  async step (n, { gpu = false, budget = 20000 } = {}) {
     const rt = this.vm.runtime, gl = this.render.gl, px = new Uint8Array(4), cpu = [], total = [], start = realNow();
-    for (let i = 0; i < n; i++) { if (this.t) this.t = Math.floor(this.t / 1000 * 29.7 + 1.0001) * 1000 / 29.7; const a = realNow(); rt._step(); const b = realNow(); cpu.push(b - a); if (gpu) { gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); total.push(realNow() - a); } if (b - start > budget) break; }
+    for (let i = 0; i < n; i++) { if (this.t) this.t = Math.floor(this.t / 1000 * 29.7 + 1.0001) * 1000 / 29.7; const a = realNow(); rt._step(); const b = realNow(); cpu.push(b - a); if (gpu) { gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); total.push(realNow() - a); } if (b - start > budget) break; await null; }
     return { cpu, total, threads: rt.threads.length };
   },
   key (key, isDown) { this.vm.postIOData('keyboard', { key, isDown }); }, mouse (x, y, isDown) { this.vm.postIOData('mouse', { x, y, isDown, canvasWidth: 480, canvasHeight: 360 }); },
