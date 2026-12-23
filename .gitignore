@@ -2,7 +2,7 @@ node_modules/
 .blood/
 out/
 dist/
-corpus/
+/corpus/
 .DS_Store
 vendor/
 .tools/
