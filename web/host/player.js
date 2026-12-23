@@ -131,7 +131,7 @@ export class Player {
                 await new Promise(resolve => idle(resolve, calm ? undefined : {timeout: 50}));
                 await costumes.openSome(calm ? 1 : 16);
             }
-            await Promise.all([...costumes.unready].map(costume => costumes.open(costume)));
+            await costumes.openAll();
         })();
         this.picturesReady = needed ? all : null;
         if (needed) all.then(() => { if (this.runtime === runtime) this.picturesReady = null; });

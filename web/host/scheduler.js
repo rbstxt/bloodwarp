@@ -147,10 +147,12 @@ export class Scheduler {
 
     // startHats, including the target order and restart rules of runtime.js.
     // Hat names are the compact names in the compiler's info JSON.
-    startHats (requestedHat, matchFields = null, optTarget = null) {
+    startHats (requestedHat, argument = null, optTarget = null) {
         const runtime = this.runtime;
         const hatMeta = Scheduler.hatMeta(requestedHat);
         if (!hatMeta) return [];
+        const sprites = runtime.scriptsByHat.get(argument === null ? requestedHat : runtime.hatKey(requestedHat, argument));
+        if (!sprites) return [];
         const newThreads = [];
         const startingThreadListLength = runtime.threads.length;
         const targets = optTarget ? [optTarget] : runtime.executableTargets;
@@ -158,11 +160,10 @@ export class Scheduler {
         for (let ti = targets.length - 1; ti >= 0; ti--) {
             const target = targets[ti];
             if (!target || target.disposed) continue;
-            const scripts = runtime.scriptsByTarget.get(target.infoIndex) || [];
+            const scripts = sprites.get(target.infoIndex);
+            if (!scripts) continue;
             for (let si = 0; si < scripts.length; si++) {
                 const script = scripts[si];
-                if (script.hat !== requestedHat) continue;
-                if (!this.hatMatches(script, matchFields)) continue;
 
                 if (hatMeta.restartExistingThreads) {
                     const existing = runtime.threadMap.get(`${target.id}&${script.index}`);
@@ -208,19 +209,6 @@ export class Scheduler {
         case 'touching': return {restartExistingThreads: false, edgeActivated: true};
         default: return null;
         }
-    }
-
-    hatMatches (script, fields) {
-        if (!fields) return true;
-        const arg = script.arg;
-        for (const key of Object.keys(fields)) {
-            const want = String(fields[key]).toUpperCase();
-            let got;
-            if (arg && typeof arg === 'object') got = arg[key] ?? arg.value ?? arg.name ?? arg.menu;
-            else got = arg;
-            if (String(got ?? '').toUpperCase() !== want) return false;
-        }
-        return true;
     }
 
     stepThread (thread) {

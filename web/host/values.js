@@ -174,24 +174,6 @@ export class Values {
     }
 
     // Port of the observable behaviour of scratch-vm util/color decimalToRgb/hexToRgb.
-    rgb (bits) {
-        const value = this.bitsToJS(bits);
-        if (typeof value === 'string' && value.startsWith('#')) {
-            let hex = value.slice(1);
-            const parsed = parseInt(hex, 16);
-            if (!Number.isNaN(parsed)) {
-                if (hex.length === 6) return [(parsed >> 16) & 255, (parsed >> 8) & 255, parsed & 255];
-                if (hex.length === 3) {
-                    const r = (parsed >> 8) & 15, g = (parsed >> 4) & 15, b = parsed & 15;
-                    return [(r << 4) | r, (g << 4) | g, (b << 4) | b];
-                }
-            }
-            return [0, 0, 0];
-        }
-        const decimal = this.scratchNumber(value) | 0;
-        return [(decimal >> 16) & 255, (decimal >> 8) & 255, decimal & 255];
-    }
-
     listInfo (ptr) {
         this._views();
         return {

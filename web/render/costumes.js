@@ -182,7 +182,14 @@ export class CostumeStore {
         this.lazy = false;
         this.closed = new Set();
         this.unready = new Set();
+        // Counts the changes to what a costume's outline is read from.
+        this.outlines = 0;
         this.canvas = document.createElement('canvas');
+    }
+
+    _outlineChanged () {
+        this.outlines++;
+        if (this.onOutline) this.onOutline();
     }
 
     // Pictures drawn since the last call may still be waiting in a batch, so they are kept.
@@ -268,6 +275,7 @@ export class CostumeStore {
         this.closed.delete(costume);
         return costume.opening ||= costume.open().catch(error => console.warn(`costume ${costume.id}: ${error.message}`)).then(() => {
             costume.imageLoaded = true;
+            this._outlineChanged();
             this.unready.delete(costume);
         });
     }
@@ -281,6 +289,9 @@ export class CostumeStore {
         }
         return work.length ? Promise.all(work) : null;
     }
+
+    /** Opens every costume there is. */
+    openAll () { return Promise.all([...this.unready].map(costume => this.open(costume))); }
 
     async _addBitmap (bytes, cx, cy, res) {
         const known = imageHeader(bytes), image = known ? null : await decodeImage(bytes);
@@ -424,7 +435,10 @@ export class CostumeStore {
             (costume.emptyMips ||= new Set()).add(level);
             return null;
         }
-        costume.largestMIPScale = Math.max(costume.largestMIPScale, mipScale);
+        if (mipScale > costume.largestMIPScale) {
+            costume.largestMIPScale = mipScale;
+            this._outlineChanged();
+        }
         return this._store(costume, level, canvas, canvas.width, canvas.height, region || undefined);
     }
 

@@ -233,6 +233,30 @@ fn layout(mut c: C) {
     }
     align(mut c)
     for t in 0..c.ts.len() { target(mut c, t) }
+    // 全部0のリスト。sがリストの番地、eが要素数
+    align(mut c)
+    for b in c.blank {
+        putrel(mut c, b.s, c.img.len() + c.zeros)
+        c.zeros += b.e * 8
+    }
+}
+
+/// [0,0,…] の要素数。ほかの値があるか短ければ0
+fn all_zero(c: C, j: J) -> u64 {
+    if j.e - j.s < 2048 { return 0 }
+    let n: u64 = 0
+    let p = j.s
+    // "0,0,0,0," を8バイトずつ見る
+    while p + 8 <= j.e && std.bytes.load_u64_le(c.src, p) == 0x2C30_2C30_2C30_2C30 {
+        n += 4
+        p += 8
+    }
+    while p < j.e {
+        if c.src[p] != '0' || (p + 1 < j.e && c.src[p + 1] != ',') { return 0 }
+        n += 1
+        p += 2
+    }
+    if p == j.e { 0 } else { n }
 }
 
 fn list(mut c: C, i: u64, at: u64) {
@@ -240,21 +264,50 @@ fn list(mut c: C, i: u64, at: u64) {
     put32(mut c, at + 12, 3)
     if v.init == 0 || c.js[v.init].k != 7 { return }
     let j = c.js[v.init]
+    let blank = all_zero(c, j)
+    if blank != 0 {
+        c.vs[i].m = 1
+        put32(mut c, at + 4, blank)
+        put32(mut c, at + 8, blank)
+        c.blank.push(R { s: at, e: blank })
+        return
+    }
     // 先に中身の数を数えず、要素を一時領域に集める(文字列はイメージに直接置く)
-    let xs: Vec<u64> = []
+    let xs: Vec<u64> = Vec.with_capacity((j.e - j.s) / 4 + 16)
     let p = j.s
     let m: u64 = 0
+    let last = R { s: 0, e: 0 }
+    let before = str_value(mut c, 0)
     while p < j.e {
         let ch = c.src[p]
         if ch == ',' || ch <= ' ' {
             p += 1
             continue
         }
+        // 15桁までの整数の近道。先頭の0は文字列なので除く
+        let q = if ch == '"' { p + 1 } else { p }
+        let y: u64 = 0
+        let f = q
+        while f < q + 15 && c.src[f] >= '0' && c.src[f] <= '9' {
+            y = y * 10 + (c.src[f] - '0').to_u64()
+            f += 1
+        }
+        if f > q && (f == q + 1 || c.src[q] != '0') && (if ch == '"' { c.src[f] == '"' && !v.keep } else { c.src[f] == ',' || c.src[f] == ']' }) {
+            xs.push(y.to_f64().to_bits())
+            m |= 1
+            p = if ch == '"' { f + 1 } else { f }
+            continue
+        }
         if ch == '"' {
             let e = strend(c, p)
-            let x = json_value(mut c, 4, R { s: p + 1, e: e }, v.keep)
-            xs.push(x)
-            m |= kind_of(x, e == p + 1)
+            let w = R { s: p + 1, e: e }
+            // 同じ文字列が続くことが多い
+            if !eqr(c, w, last) {
+                before = json_value(mut c, 4, w, v.keep)
+                last = w
+            }
+            xs.push(before)
+            m |= kind_of(before, e == p + 1)
             p = e + 1
             continue
         }

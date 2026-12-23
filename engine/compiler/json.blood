@@ -47,8 +47,9 @@ pub fn value(mut c: C, p0: u64, depth: u64, raw: u64) -> u64 {
         if raw == 3 {
             let i = p + 1
             while c.src[i] != ']' {
+                while i + 8 <= c.src.len() && std.bytes.load_u64_le(c.src, i) == 0x2C30_2C30_2C30_2C30 { i += 8 }
                 if c.src[i] == '"' { i = strend(c, i) }
-                i += 1
+                if c.src[i] != ']' { i += 1 }
             }
             c.js.push(J { k: 7, s: p + 1, e: i, nx: me + 1 })
             return i + 1

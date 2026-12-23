@@ -97,8 +97,8 @@ export class Input {
         if (!down && had) this.keys.delete(scratch);
         this.updateKeyByte(scratch);
         if (down) {
-            this.runtime.startHats('key', {KEY_OPTION: scratch});
-            this.runtime.startHats('key', {KEY_OPTION: 'any'});
+            this.runtime.startHats('key', scratch);
+            this.runtime.startHats('key', 'any');
         }
     }
 

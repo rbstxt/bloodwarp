@@ -796,16 +796,26 @@ pub fn cond(mut c: C, i: u64) {
             val(mut c, n.a)
             c.call_(H_TOUCHING)
         }
-        .TouchColor => {
+        .TouchColor | .ColorTouch => {
+            // 直前と同じ場面についてならrtが答え、そうでなければ(2)ホストが調べる
+            let both = n.op == Op.ColorTouch
             c.get_(0)
             val(mut c, n.a)
+            if both { val(mut c, n.b) } else { c.i64(0) }
+            c.i32(if both { 1 } else { 0 })
+            c.call_(RT_SAW)
+            let t = local(mut c, TI)
+            c.tee_(t)
+            c.i32(2)
+            c.b(0x46)
+            c.b(0x04)
+            c.b(TI)
+            c.get_(0)
             c.call_(H_TOUCHING_COLOR)
-        }
-        .ColorTouch => {
-            c.get_(0)
-            val(mut c, n.a)
-            val(mut c, n.b)
-            c.call_(H_COLOR_TOUCHING)
+            c.b(0x05)
+            c.get_(t)
+            c.b(0x0B)
+            free(mut c, TI, t)
         }
         .Online => c.call_(H_ONLINE),
         _ => {

@@ -61,19 +61,26 @@ export class HostRuntime {
         this.edgeAddresses = (info.edges || []).map(addr => addr >>> 0);
         this.scripts = (info.scripts || []).map((script, index) => Object.assign({}, script, {
             index,
-            id: script.id ?? index,
-            arg: this.decodeHatArgument(script.arg)
+            id: script.id ?? index
         }));
-        this.scriptsByTarget = new Map();
+        // For each hat, and each hat with its argument: the scripts of every sprite that has some.
+        this.scriptsByHat = new Map();
         for (const script of this.scripts) {
-            if (!this.scriptsByTarget.has(script.target)) this.scriptsByTarget.set(script.target, []);
-            this.scriptsByTarget.get(script.target).push(script);
+            for (const key of [script.hat, this.hatKey(script.hat, script.arg)]) {
+                if (!this.scriptsByHat.has(key)) this.scriptsByHat.set(key, new Map());
+                const sprites = this.scriptsByHat.get(key);
+                if (!sprites.has(script.target)) sprites.set(script.target, []);
+                sprites.get(script.target).push(script);
+            }
         }
 
         this.installTargets();
         this.scheduler = new Scheduler(this);
         this.input = new Input(this);
     }
+
+    // Names of messages, keys and backdrops match whatever their case.
+    hatKey (hat, argument) { return `${hat}:${String(argument ?? '').toUpperCase()}`; }
 
     initializeIO () {
         const io = this.ioPtr;
@@ -163,7 +170,7 @@ export class HostRuntime {
     addTarget (target) {
         this.targets.push(target);
         this.executableTargets.push(target);
-        this._pointers = null;
+        this.layersChanged();
         this.targetByPtr.set(target.ptr, target);
         target.infoIndex = target.info.spriteIndex ?? target.infoIndex ?? (target.info.spriteIndex || 0);
     }
@@ -185,6 +192,12 @@ export class HostRuntime {
         return this.targetByPtr.get(ptr >>> 0) || null;
     }
 
+    // A sprite came, went or moved in front of another.
+    layersChanged () {
+        this._pointers = null;
+        if (this.renderer && this.renderer.forgetLook) this.renderer.forgetLook();
+    }
+
     targetPointersBackToFront () {
         // Shared until the layer order changes; callers must not modify it.
         if (this._pointers) return this._pointers;
@@ -200,14 +213,14 @@ export class HostRuntime {
     removeExecutable (target) {
         const index = this.executableTargets.indexOf(target);
         if (index !== -1) this.executableTargets.splice(index, 1);
-        this._pointers = null;
+        this.layersChanged();
     }
 
     moveExecutable (target, delta) {
         const oldIndex = this.executableTargets.indexOf(target);
         if (oldIndex === -1) return -1;
         this.executableTargets.splice(oldIndex, 1);
-        this._pointers = null;
+        this.layersChanged();
         let newIndex = oldIndex + delta;
         if (newIndex > this.executableTargets.length) newIndex = this.executableTargets.length;
         if (newIndex <= 0) {
@@ -233,11 +246,12 @@ export class HostRuntime {
         if (mode === 0) this.setExecutablePosition(target, Infinity);
         else if (mode === 1) this.setExecutablePosition(target, -Infinity);
         else this.moveExecutable(target, amount);
-        this.requestRedraw();
+        // Drawn at the end of the frame, but like in scratch-vm it does not end the pass.
+        this.pictureChanged = true;
     }
 
-    startHats (hat, fields = null, target = null) {
-        return this.scheduler ? this.scheduler.startHats(hat, fields, target) : [];
+    startHats (hat, argument = null, target = null) {
+        return this.scheduler ? this.scheduler.startHats(hat, argument, target) : [];
     }
 
     stopForTarget (target, exception = null) {
@@ -251,7 +265,7 @@ export class HostRuntime {
     disposeTarget (target, exception = null) {
         if (!target || target.disposed || target.isOriginal) return;
         target.disposed = true;
-        this._pointers = null;
+        this.layersChanged();
         this.stopForTarget(target, exception);
         if (this.renderer && this.renderer.setBubble) this.renderer.setBubble(target.ptr, null, false);
         this.removeExecutable(target);
@@ -263,7 +277,8 @@ export class HostRuntime {
         this.changeCloneCounter(-1);
         this.pendingMemoryFrees.push(target);
         if (this.monitors && this.monitors.targetDisposed) this.monitors.targetDisposed(target);
-        this.requestRedraw();
+        this.pictureChanged = true;
+        if (target.visible) this.requestRedraw();
     }
 
     flushPendingMemoryFrees () {
@@ -304,7 +319,7 @@ export class HostRuntime {
         }
         this.targets = survivors;
         this.executableTargets = this.executableTargets.filter(target => target.isOriginal && !target.disposed);
-        this._pointers = null;
+        this.layersChanged();
         // As in scratch-vm, only the script that asked stops at once: the others in the same pass
         // still get their turn, and nothing runs them again.
         const active = this.scheduler && this.scheduler.activeThread;
@@ -313,42 +328,6 @@ export class HostRuntime {
         this.scheduler.abandon(this.threads);
         this.threads = [];
         this.threadMap.clear();
-    }
-
-    decodeHatArgument (arg) {
-        if (typeof arg !== 'string') return arg;
-        const text = arg.trim();
-        if ((text.startsWith('{') && text.endsWith('}')) || (text.startsWith('[') && text.endsWith(']'))) {
-            try { return JSON.parse(text); } catch (_) {}
-        }
-        return arg;
-    }
-
-    edgeNumericArgument (arg) {
-        if (arg && typeof arg === 'object') {
-            return {
-                menu: String(arg.menu ?? arg.WHENGREATERTHANMENU ?? arg.option ?? arg.type ?? 'timer').toLowerCase(),
-                value: +(arg.value ?? arg.VALUE ?? arg.threshold ?? 0)
-            };
-        }
-        const text = String(arg ?? '');
-        let match = text.match(/^([^>:=|]+)\s*[>:=|]\s*(.+)$/);
-        if (match) return {menu: match[1].trim().toLowerCase(), value: +match[2]};
-        return {menu: 'timer', value: +text || 0};
-    }
-
-    evaluateEdgeHat (target, script) {
-        if (script.hat === 'greater') {
-            const {menu, value} = this.edgeNumericArgument(script.arg);
-            if (menu === 'loudness') return (this.audio ? this.audio.getLoudness() : -1) > value;
-            return this.values.readF64(this.ioPtr + 24) > value;
-        }
-        if (script.hat === 'touching') {
-            let object = script.arg;
-            if (object && typeof object === 'object') object = object.TOUCHINGOBJECTMENU ?? object.value ?? object.menu;
-            return this.touchingObject(target, object);
-        }
-        return true;
     }
 
     touchingObject (target, object) {
@@ -476,6 +455,12 @@ export class HostRuntime {
         // Edge-activated hats are evaluated before every execution pass.
         this.startHats('touching');
         this.startHats('greater');
+        // What changed before the scripts run, such as effects cleared by the green flag, is drawn but
+        // does not end their first pass.
+        if (this.needsDraw()) {
+            this.pictureChanged = true;
+            this.clearTargetDirty();
+        }
         this.redrawRequested = false;
         const doneThreads = this.scheduler.stepThreads();
         this.flushPendingMemoryFrees();

@@ -128,6 +128,7 @@ export async function loadProjectData ({projectBytes, assetBytes, rtBytes, bwcBy
     const t0 = now();
 
     if (renderer.reset) renderer.reset(runtime.stageWidth, runtime.stageHeight);
+    if (renderer.bindRuntime) renderer.bindRuntime(rt);
     let costumeCount = 0;
     for (const target of info.targets || []) costumeCount += (target.costumes || []).length;
     const metricsPtr = costumeCount ? rt.rt_metrics(costumeCount) >>> 0 : 0;
@@ -196,7 +197,8 @@ export async function loadProjectData ({projectBytes, assetBytes, rtBytes, bwcBy
     await Promise.all(jobs);
     // A project can start before its sounds are here: they join in where they should be by then.
     result.sounds = Promise.all(sounds);
-    if (audio && audio.headless) await result.sounds;
+    // Steps made by hand leave no time for either to arrive.
+    if (audio && audio.headless) await Promise.all([result.sounds, renderer.costumes && renderer.costumes.openAll && renderer.costumes.openAll()]);
     runtime.readCostumeMetrics();
     if (monitors && monitors.install) monitors.install(info.monitors || []);
     timing.assets = now() - t0;

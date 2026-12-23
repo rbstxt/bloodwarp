@@ -15,9 +15,7 @@ fn keep(v: Vec<u8>) -> u32 needs { std.Unsafe, Heap } {
     let w: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw<u64>(p.to_u64())
     let n = v.len() / 8
     for i in 0..n {
-        let k = i * 8
-        let lo = v[k].to_u64() | v[k + 1].to_u64() << 8 | v[k + 2].to_u64() << 16 | v[k + 3].to_u64() << 24
-        w.write_at(i, lo | v[k + 4].to_u64() << 32 | v[k + 5].to_u64() << 40 | v[k + 6].to_u64() << 48 | v[k + 7].to_u64() << 56)
+        w.write_at(i, std.bytes.load_u64_le(v, i * 8))
     }
     for i in (n * 8)..v.len() { d.write_at(i, v[i]) }
     p
@@ -38,7 +36,10 @@ pub fn bwc_parse(ptr: u32, len: u32) -> u32 {
     provide { std.Unsafe, Heap } {
         let src: Vec<u8> = Vec.with_capacity(len.to_u64() + len.to_u64() / 4 + 4096)
         let s: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw<u8>(ptr.to_u64())
-        for i in 0..len.to_u64() { src.push(s.add(i).read()) }
+        let w: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw<u64>(ptr.to_u64())
+        let words = len.to_u64() / 8
+        for i in 0..words { src.push_u64_le(w.read_at(i)) }
+        for i in (words * 8)..len.to_u64() { src.push(s.add(i).read()) }
         src.push(' ')
         let c = C.new(move src)
         // 空文字は必ず0番
@@ -63,12 +64,14 @@ pub fn bwc_parse(ptr: u32, len: u32) -> u32 {
         wr(x + 44, c.imgrel.len().to_u32())
         wr(x + 48, keep_words(c.inforel))
         wr(x + 52, c.inforel.len().to_u32())
+        // ゼロばかりのリストはイメージに入れず、その後ろに場所だけ取る
+        wr(x + 56, (c.img.len() + c.zeros).to_u32())
         x
     }
 }
 
 @export("bwc_size")
-pub fn bwc_size(ctx: u32) -> u32 { provide { std.Unsafe } { rd(ctx + 12) } }
+pub fn bwc_size(ctx: u32) -> u32 { provide { std.Unsafe } { rd(ctx + 56) } }
 
 /// 番地をbaseだけ底上げする。戻り値はctx自身(先頭8語が結果)
 @export("bwc_emit")

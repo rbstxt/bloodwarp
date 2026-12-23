@@ -44,6 +44,7 @@ pub const C_COLORS: u64 = 92
 pub const C_SPELLED: u64 = 120
 pub const C_JOINS: u64 = 124
 pub const C_NAMED: u64 = 128
+pub const C_LOOK: u64 = 132
 pub const C_ALLOCATED: u64 = 96
 pub const C_THRESHOLD: u64 = 104
 pub const C_FIXED_LIMIT: u64 = 112
@@ -2904,6 +2905,102 @@ pub fn rt_list_drop(l: u32) {
     }
 }
 
+// What the last "touching color?" saw. A project finds out a color by asking about one after the
+// other, so the colors under the sprite are kept while nothing on the stage has changed.
+//   0 valid  4 target  8 mask  12 count of targets  16 their pointers  20 their looks, then the
+//   asking target's  24 count of colors  28 color asked for  32 mask asked for  40 colors
+const LOOK_SIZE: u64 = 112
+const NO_MASK: u32 = 0xffff_ffff
+
+@inline(always)
+priv fn packed_color(color: u64) -> u32 needs { std.Unsafe, Heap } {
+    if is_str(color) {
+        let p: u64 = str_ptr(color)
+        if rd32(p) > 0u32 && rd16(str_data(p)) == 35u16 {
+            let rgb: u32 = parse_hex_color_units(p)
+            return if rgb == 0xffff_ffffu32 { 0u32 } else { rgb & 0xff_ffffu32 }
+        }
+    }
+    (js_int32_number(value_num(color)).to_u64() & 0xff_ffffu64).to_u32()
+}
+
+// Everything that decides the picture of a target: position, direction, size, effects, costume,
+// visibility, rotation style and where its costumes are.
+priv fn same_look(t: u64, w: u64) -> bool needs { std.Unsafe, Heap } {
+    if rd64(t) != rd64(w) || rd64(t + 8u64) != rd64(w + 8u64) || rd64(t + 96u64) != rd64(w + 88u64) { return false }
+    if rd64(t + 16u64) != rd64(w + 16u64) || rd64(t + 24u64) != rd64(w + 24u64) { return false }
+    let diff: u64 = (rd64(t + 40u64) ^ rd64(w + 32u64)) | (rd64(t + 48u64) ^ rd64(w + 40u64)) | (rd64(t + 56u64) ^ rd64(w + 48u64)) |
+        (rd64(t + 64u64) ^ rd64(w + 56u64)) | (rd64(t + 72u64) ^ rd64(w + 64u64)) | (rd64(t + 80u64) ^ rd64(w + 72u64)) | (rd64(t + 88u64) ^ rd64(w + 80u64))
+    diff == 0u64 && rd32(t + 108u64) == rd32(w + 96u64) && rd32(t + 188u64) == rd32(w + 100u64) && rd32(t + 192u64) == rd32(w + 104u64)
+}
+
+priv fn keep_look(t: u64, w: u64) needs { std.Unsafe, Heap } {
+    for i in 0u64..4u64 { wr64(w + i * 8u64, rd64(t + i * 8u64)) }
+    for i in 0u64..7u64 { wr64(w + 32u64 + i * 8u64, rd64(t + 40u64 + i * 8u64)) }
+    wr64(w + 88u64, rd64(t + 96u64))
+    wr32(w + 96u64, rd32(t + 108u64))
+    wr32(w + 100u64, rd32(t + 188u64))
+    wr32(w + 104u64, rd32(t + 192u64))
+}
+
+priv fn others_same(look: u64, t: u32) -> bool needs { std.Unsafe, Heap } {
+    let list: u64 = rd32(look + 16u64).to_u64()
+    let words: u64 = rd32(look + 20u64).to_u64()
+    for i in 0u64..rd32(look + 12u64).to_u64() {
+        let p: u32 = rd32(list + i * 4u64)
+        if p == t { continue }
+        let w: u64 = words + i * LOOK_SIZE
+        // Of a hidden sprite only that it stays hidden matters.
+        if rd32(p.to_u64() + 100u64) == 0u32 && rd32(w + 92u64) == 0u32 { continue }
+        if !same_look(p.to_u64(), w) { return false }
+    }
+    true
+}
+
+@export("rt_look")
+pub fn rt_look() -> u32 { provide { std.Unsafe, Heap } { rd32(ctrl(C_LOOK)) } }
+
+/// Whether all targets but t look as they did at the last rt_look_keep.
+@export("rt_look_others")
+pub fn rt_look_others(t: u32) -> u32 {
+    provide { std.Unsafe, Heap } { if others_same(rd32(ctrl(C_LOOK)).to_u64(), t) { 1u32 } else { 0u32 } }
+}
+
+/// Remembers how t looks, and all other targets too if asked.
+@export("rt_look_keep")
+pub fn rt_look_keep(t: u32, all: u32) {
+    provide { std.Unsafe, Heap } {
+        let look: u64 = rd32(ctrl(C_LOOK)).to_u64()
+        let words: u64 = rd32(look + 20u64).to_u64()
+        let n: u64 = rd32(look + 12u64).to_u64()
+        wr32(look + 4u64, t)
+        keep_look(t.to_u64(), words + n * LOOK_SIZE)
+        if all == 0u32 { return }
+        let list: u64 = rd32(look + 16u64).to_u64()
+        for i in 0u64..n { keep_look(rd32(list + i * 4u64).to_u64(), words + i * LOOK_SIZE) }
+    }
+}
+
+/// "touching color?" and "color is touching?": 1 yes, 0 no, 2 the host has to look.
+@export("rt_saw")
+pub fn rt_saw(t: u32, color: u64, mask: u64, masked: u32) -> u32 {
+    provide { std.Unsafe, Heap } {
+        let look: u64 = rd32(ctrl(C_LOOK)).to_u64()
+        let rgb: u32 = packed_color(color)
+        let part: u32 = if masked == 0u32 { NO_MASK } else { packed_color(mask) }
+        wr32(look + 28u64, rgb)
+        wr32(look + 32u64, part)
+        if rd32(look) == 0u32 || rd32(look + 4u64) != t || rd32(look + 8u64) != part { return 2u32 }
+        if (rd32(CMD + 4u64) | rd32(CMD + 16u64) | rd32(CMD + 28u64) | rd32(CMD + 36u64)) != 0u32 { return 2u32 }
+        if !same_look(t.to_u64(), rd32(look + 20u64).to_u64() + rd32(look + 12u64).to_u64() * LOOK_SIZE) { return 2u32 }
+        if !others_same(look, t) { return 2u32 }
+        for i in 0u64..rd32(look + 24u64).to_u64() {
+            if ((rd32(look + 40u64 + i * 4u64) ^ rgb) & 0xf8_f8f0u32) == 0u32 { return 1u32 }
+        }
+        0u32
+    }
+}
+
 @export("rt_gc_maybe")
 pub fn rt_gc_maybe() {
     provide { std.Unsafe, Heap } {
@@ -2956,6 +3053,9 @@ pub fn rt_init() {
         zero_bytes(colors, 262144u64)
         wr32(ctrl(C_COLORS), colors.to_u32())
         wr64(ctrl(C_RNG), 0x243f_6a88_85a3_08d3u64)
+        let look: u64 = grab(320u64, 16u32)
+        zero_bytes(look, 320u64)
+        wr32(ctrl(C_LOOK), look.to_u32())
 
         zero_bytes(IO, 512u64)
         wrf64(IO + 32u64, 480.0)
@@ -3054,6 +3154,10 @@ pub fn root(flag: u32) -> u32 {
         rt_list_unroot(0u32)
         rt_list_drop(0u32)
         rt_gc_maybe()
+        let _ = rt_look()
+        let _ = rt_look_others(0u32)
+        rt_look_keep(0u32, 0u32)
+        let _ = rt_saw(0u32, sv, sv, 0u32)
     }
     0u32
 }

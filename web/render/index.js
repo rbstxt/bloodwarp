@@ -206,11 +206,9 @@ const maskMatches = (a, b) => (
     (a[1] & 0b11111100) === (b[1] & 0b11111100) &&
     (a[2] & 0b11111100) === (b[2] & 0b11111100)
 );
-const parseColor = value => {
-    if (Array.isArray(value) || ArrayBuffer.isView(value)) return [value[0] || 0, value[1] || 0, value[2] || 0];
-    value = Number(value) || 0;
-    return [(value >>> 16) & 255, (value >>> 8) & 255, value & 255];
-};
+const packColor = color => ((color[0] & 255) << 16) | ((color[1] & 255) << 8) | (color[2] & 255);
+const unpackColor = packed => [(packed >>> 16) & 255, (packed >>> 8) & 255, packed & 255];
+const LOOK_BYTES = 112, LOOK_COLORS = 64; // as in rt.blood
 
 class Renderer {
     constructor (canvas, {width = 480, height = 360, hq = false} = {}) {
@@ -236,6 +234,8 @@ class Renderer {
         this._position = [0, 0];
         this._candidates = [];
         this._union = new Bounds();
+        this.penReads = 0;
+        this._scene = {layers: [], target: 0, costumes: null, outlines: 0, penReads: 0, hq: false, age: 0, ages: new Uint32Array(0), colors: new Uint32Array(0), across: 0, middleX: 0, middleY: 0};
         this._queryBox = new Bounds();
         this._rawEffects = new Float64Array(7);
         this._fx = new Float64Array(7);
@@ -524,9 +524,12 @@ class Renderer {
         this.bubbles.dispose();
         this.costumes = new CostumeStore(this.gl);
         this.costumes.lazy = !!this.lazy;
+        this.costumes.onOutline = () => this.forgetLook();
+        this.rt = null;
         this.bubbles = new BubbleStore(this.gl);
         this._queryStates.clear();
-        this._candidates.length = 0;
+        this._candidates.length = this._scene.layers.length = 0;
+        this._scene.target = 0;
         this._viewsBuffer = this._views = null;
         this.setStageSize(width, height);
         this._createPenLayer(Math.round(width * this.penQuality), Math.round(height * this.penQuality));
@@ -586,6 +589,7 @@ class Renderer {
         const runCount = v.u32[(ci + 7)];
         if (!this._penChanges(v, ci)) return;
         this.penChanged = true;
+        this.forgetLook();
         this.costumes.nextPass();
         const gl = this.gl;
         if (v.i32[(ci + 9)]) {
@@ -1219,6 +1223,7 @@ class Renderer {
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         this.penSilhouette.updatePixels(this.penWidth, this.penHeight, this.penPixels, true);
         this.penSilDirty = false;
+        this.penReads++;
     }
 
     // The result array is reused by the next call.
@@ -1360,12 +1365,14 @@ class Renderer {
         return -1;
     }
 
-    touchingColor (memory, cmdPtr, targetPtr, targetPtrs, rgbInput, maskInput) {
+    // Asks for the color in the rt_look block; rt_saw answers when nothing has changed since.
+    touchingColor (memory, cmdPtr, targetPtr, targetPtrs) {
         if (cmdPtr) this._consumePen(memory, cmdPtr);
         this._updatePenSilhouette();
-        const rgb = parseColor(rgbInput);
-        const maskRgb = maskInput === null || maskInput === undefined ? null : parseColor(maskInput);
-        const v = this._memoryViews(memory);
+        const scene = this._sceneFor(targetPtr, targetPtrs), v = this._memoryViews(memory), {u32} = v, look = this._look.at >> 2;
+        const wanted = u32[look + 7], maskKey = u32[look + 8];
+        const rgb = unpackColor(wanted), maskRgb = maskKey === 0xffffffff ? null : unpackColor(maskKey);
+        u32[look] = 0;
         const target = this._prepareQueryTarget(v, targetPtr);
         if (!target.costume) return false;
         const tb = this._queryBounds(target);
@@ -1373,34 +1380,52 @@ class Renderer {
 
         // Topmost first, like scratch-render: sprites, then the pen layer just above the backdrop.
         const candidates = this._candidates, union = this._union;
-        let count = 0;
+        let count = 0, shared = true;
         const add = (state, bounds) => {
             if (!tb.intersects(bounds)) return;
             const c = candidates[count] ||= {state: null, bounds: new Bounds()};
             c.bounds.copy(tb).intersection(bounds);
-            if (!c.bounds.width || !c.bounds.height) return;
+            // What only touches the edge does not count, so then colors depend on who asks.
+            if (!c.bounds.width || !c.bounds.height) { shared = false; return; }
             c.state = state;
             if (count++) union.union(c.bounds);
             else union.copy(c.bounds);
         };
-        for (let i = targetPtrs.length - 1; i >= 0; i--) {
-            if (i === 0) add(null, tb);
-            const ptr = targetPtrs[i];
-            if (ptr === targetPtr || !v.i32[(ptr >> 2) + 25]) continue;
-            const s = this._prepareQueryTarget(v, ptr);
-            if (s.costume) add(s, s.snapped);
+        const {layers} = scene;
+        if (!layers.length) {
+            for (let i = targetPtrs.length - 1; i >= 0; i--) {
+                if (i === 0) layers.push(null);
+                const ptr = targetPtrs[i];
+                if (ptr === targetPtr || !v.i32[(ptr >> 2) + 25]) continue;
+                const s = this._prepareQueryTarget(v, ptr);
+                if (s.costume) layers.push(s);
+            }
         }
+        for (let i = 0; i < layers.length; i++) add(layers[i], layers[i] ? layers[i].snapped : tb);
         const checkingBackground = colorMatches(rgb, [255, 255, 255], 0);
         if (!checkingBackground && !count) return false;
         const bounds = checkingBackground ? tb : union;
         const color = this._color, blend = this._blend;
         const effectMaskNoGhost = target.mask & ~(1 << 6);
-        for (let y = bounds.bottom; y <= bounds.top; y++) {
-            for (let x = bounds.left; x <= bounds.right; x++) {
+        const small = shared && (tb.width + 1) * (tb.height + 1) <= LOOK_COLORS;
+        const area = small ? tb : bounds;
+        let found = false, kept = 0;
+        for (let y = area.bottom; y <= area.top; y++) {
+            for (let x = area.left; x <= area.right; x++) {
                 const onTarget = maskRgb ?
                     maskMatches(this._sampleCostume(target, x, y, color, effectMaskNoGhost), maskRgb) :
                     this._touchingCostume(target, x, y);
                 if (!onTarget) continue;
+                const cell = ((y + scene.middleY) * scene.across) + x + scene.middleX;
+                if (shared && scene.ages[cell] === scene.age) {
+                    const known = scene.colors[cell];
+                    if (small) u32[look + 10 + kept++] = known;
+                    if (((known ^ wanted) & 0xf8f8f0) === 0) {
+                        if (!small) return true;
+                        found = true;
+                    }
+                    continue;
+                }
                 // Composite candidates topmost-first over the white background.
                 color[0] = color[1] = color[2] = 0;
                 let alpha = 1;
@@ -1419,10 +1444,70 @@ class Renderer {
                 color[1] += 255 * alpha;
                 color[2] += 255 * alpha;
                 color[3] = 255 * (1 - alpha);
-                if (colorMatches(color, rgb, 0)) return true;
+                if (shared) {
+                    scene.ages[cell] = scene.age;
+                    scene.colors[cell] = packColor(color);
+                    if (small) u32[look + 10 + kept++] = scene.colors[cell];
+                }
+                if (colorMatches(color, rgb, 0)) {
+                    if (!small) return true;
+                    found = true;
+                }
             }
         }
-        return false;
+        if (small) {
+            u32[look + 2] = maskKey;
+            u32[look + 6] = kept;
+            u32[look] = 1;
+        }
+        return found;
+    }
+
+    // The rt_look block of rt.blood, where the runtime finds what the last question saw.
+    bindRuntime (rt) {
+        this.rt = rt;
+        this._look = {at: rt.rt_look() >>> 0, list: 0, words: 0, room: 0, pointers: null};
+    }
+
+    // Things the runtime cannot see have changed: the pen layer, a costume's outline.
+    forgetLook () { if (this.rt) this._memoryViews(this.rt.memory).u32[this._look.at >> 2] = 0; }
+
+    // The colors behind one sprite, kept for as long as nothing else on the stage changes.
+    _sceneFor (targetPtr, targetPtrs) {
+        const scene = this._scene, look = this._look, {costumes, rt} = this;
+        let same = scene.target === targetPtr && scene.costumes === costumes &&
+            scene.outlines === costumes.outlines && scene.penReads === this.penReads && scene.hq === this.hq;
+        if (look.pointers !== targetPtrs) {
+            same = false;
+            const count = targetPtrs.length;
+            if (count > look.room) {
+                if (look.room) { rt.rt_free(look.list); rt.rt_free(look.words); }
+                look.room = count * 2;
+                look.list = rt.rt_alloc(look.room * 4) >>> 0;
+                look.words = rt.rt_alloc((look.room + 1) * LOOK_BYTES) >>> 0;
+            }
+            const {u32} = this._memoryViews(rt.memory);
+            u32.set(targetPtrs, look.list >> 2);
+            u32[(look.at >> 2) + 3] = count;
+            u32[(look.at >> 2) + 4] = look.list;
+            u32[(look.at >> 2) + 5] = look.words;
+            look.pointers = targetPtrs;
+        }
+        same = same && rt.rt_look_others(targetPtr) === 1;
+        rt.rt_look_keep(targetPtr, same ? 0 : 1);
+        if (same) return scene;
+        scene.layers.length = 0;
+        const middleX = Math.ceil(this.stageWidth / 2) + 1, middleY = Math.ceil(this.stageHeight / 2) + 1, cells = ((middleX * 2) + 1) * ((middleY * 2) + 1);
+        if (scene.ages.length !== cells) {
+            scene.ages = new Uint32Array(cells);
+            scene.colors = new Uint32Array(cells);
+        }
+        Object.assign(scene, {target: targetPtr, costumes, outlines: costumes.outlines, penReads: this.penReads, hq: this.hq, across: (middleX * 2) + 1, middleX, middleY});
+        if (++scene.age === 0x100000000) {
+            scene.ages.fill(0);
+            scene.age = 1;
+        }
+        return scene;
     }
 
     _penScratchColor (x, y, dst) {

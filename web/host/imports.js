@@ -52,11 +52,6 @@ export function createHostImports (runtime) {
         return -1;
     };
 
-    const colorArgs = mask => {
-        runtime.flushPenForReadback();
-        return [runtime.memory, runtime.cmdPtr, runtime.targetPointersBackToFront(), mask];
-    };
-
     return {
         now: () => runtime.warpNow(),
         days: () => {
@@ -84,7 +79,7 @@ export function createHostImports (runtime) {
 
         broadcast: (ptr, value, wait) => {
             const name = str(value);
-            const started = runtime.startHats('broadcast', {BROADCAST_OPTION: name});
+            const started = runtime.startHats('broadcast', name);
             return wait ? threadHandle(started) : 0;
         },
         busy: handle => runtime.handleBusy(handle | 0),
@@ -116,20 +111,12 @@ export function createHostImports (runtime) {
         stop_all: () => runtime.stopAll(),
 
         touching: (ptr, value) => runtime.touchingObject(target(ptr), str(value)) ? 1 : 0,
-        touching_color: (ptr, value) => {
-            const t = target(ptr);
-            if (!t || !runtime.renderer || !runtime.renderer.touchingColor) return 0;
-            const rgb = V.rgb(value);
-            const [memory, cmdPtr, targets] = colorArgs(null);
-            return runtime.renderer.touchingColor(memory, cmdPtr, t.ptr, targets, rgb, null) ? 1 : 0;
-        },
-        color_touching: (ptr, targetColor, maskColor) => {
-            const t = target(ptr);
-            if (!t || !runtime.renderer || !runtime.renderer.touchingColor) return 0;
-            const rgb = V.rgb(targetColor);
-            const mask = V.rgb(maskColor);
-            const [memory, cmdPtr, targets] = colorArgs(mask);
-            return runtime.renderer.touchingColor(memory, cmdPtr, t.ptr, targets, rgb, mask) ? 1 : 0;
+        // For both color questions: rt_saw has noted which color is asked for.
+        touching_color: ptr => {
+            const {renderer} = runtime;
+            if (!renderer || !renderer.touchingColor) return 0;
+            runtime.flushPenForReadback();
+            return renderer.touchingColor(runtime.memory, runtime.cmdPtr, ptr >>> 0, runtime.targetPointersBackToFront()) ? 1 : 0;
         },
 
         distance: (ptr, value) => {
@@ -213,7 +200,7 @@ export function createHostImports (runtime) {
                 rt.rt_costume(stage.ptr, value);
             }
             const costume = stage.currentCostume || {};
-            const started = runtime.startHats('backdrop', {BACKDROP: costume.name || ''});
+            const started = runtime.startHats('backdrop', costume.name || '');
             runtime.requestRedraw();
             return wait ? threadHandle(started) : 0;
         },

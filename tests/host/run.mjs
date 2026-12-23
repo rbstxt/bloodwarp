@@ -26,10 +26,10 @@ function* hostProgram (thread, runtime, script, log) {
             yield 'tick';
             break;
         case 'broadcast':
-            runtime.startHats('broadcast', {BROADCAST_OPTION: action.message});
+            runtime.startHats('broadcast', action.message);
             break;
         case 'broadcastWait':
-            yield* waitThreads(runtime.startHats('broadcast', {BROADCAST_OPTION: action.message}));
+            yield* waitThreads(runtime.startHats('broadcast', action.message));
             break;
         case 'stopOthers':
             runtime.stopForTarget(thread.target, thread);
@@ -122,7 +122,7 @@ function compareScenario (name, scenario, commands) {
             }
             if (command.broadcast) {
                 oracle.broadcast(command.broadcast);
-                host.runtime.startHats('broadcast', {BROADCAST_OPTION: command.broadcast});
+                host.runtime.startHats('broadcast', command.broadcast);
             }
             oracle.step();
             host.runtime.step();

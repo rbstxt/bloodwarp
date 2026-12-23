@@ -135,7 +135,10 @@ export class Monitors {
 
     update (force = false) {
         for (const item of this.items.values()) {
-            item.el.style.display = item.visible ? '' : 'none';
+            if (item.shown !== item.visible) {
+                item.shown = item.visible;
+                item.el.style.display = item.visible ? '' : 'none';
+            }
             if (!item.visible) continue;
             if (item.isList) {
                 this.updateList(item, force);
