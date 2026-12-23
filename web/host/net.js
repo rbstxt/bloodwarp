@@ -26,8 +26,21 @@ const freeSlot = () => {
     else state.active--;
 };
 
-async function request (url, options) {
-    const response = await fetch(url, options);
+// Connections sometimes break, or go silent without breaking: ask once more. Only the few requests that
+// everything waits for have a time limit, since assets may rightly take long to get their turn.
+const PATIENCE = 8000;
+async function answerOf (url, options, limit) {
+    const control = new AbortController();
+    const timer = limit ? setTimeout(() => control.abort(), limit) : 0;
+    try {
+        return await fetch(url, {...options, signal: control.signal});
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function request (url, options, limit = 0) {
+    const response = await answerOf(url, options, limit).catch(() => answerOf(url, options, limit * 3));
     if (!response.ok) {
         const reason = (response.headers.get('content-type') || '').startsWith('text/plain') ? await response.text() : '';
         throw new Error(reason || `${url}: HTTP ${response.status}`);
@@ -46,7 +59,7 @@ export async function fetchBytes (url, isSound = false) {
 }
 
 const compile = async url => {
-    const response = await request(url);
+    const response = await request(url, undefined, PATIENCE);
     if (WebAssembly.compileStreaming && (response.headers.get('content-type') || '').startsWith('application/wasm')) {
         return WebAssembly.compileStreaming(response);
     }
@@ -136,10 +149,10 @@ const openSaved = id => makeSource(
 
 const openScratch = id => makeSource(
     async scanner => {
-        const [answer, store] = await Promise.all([request(`/api/project/${id}`), openStore()]);
+        const [answer, store] = await Promise.all([request(`/api/project/${id}`, undefined, PATIENCE), openStore()]);
         const {title, author, token, modified} = JSON.parse(utf8decode.decode(await answer.arrayBuffer()));
         const key = `/project/${id}?${encodeURIComponent(modified)}`, known = store && modified && await store.match(key).catch(() => null);
-        const bytes = await readAll(known || await request(`https://projects.scratch.mit.edu/${id}?token=${encodeURIComponent(token)}`), scanner);
+        const bytes = await readAll(known || await request(`https://projects.scratch.mit.edu/${id}?token=${encodeURIComponent(token)}`, undefined, PATIENCE), scanner);
         if (store && modified && !known && bytes.length < 0x2000000) setTimeout(() => keep(store, key, bytes), 3000);
         return {bytes, title, author};
     },
