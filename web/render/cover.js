@@ -37,14 +37,15 @@ const mergeCells = (marked, n, frame, limits) => {
     return {rects, area};
 };
 
-const clearHoles = (opaque, data, w, h) => {
+export const clearHoles = (opaque, data, w, h) => {
     const edge = MARGIN + 1, cell = (value, size) => Math.max(0, Math.min(CELLS - 1, Math.floor(value * CELLS / size)));
     for (let y = 0; y < h; y++) {
         const y0 = cell(y - edge, h) * CELLS, y1 = cell(y + 1 + edge, h) * CELLS;
         for (let x = 0; x < w; x++) {
             if (data[(y * w) + x] >>> 24 === 255) continue;
             const x0 = cell(x - edge, w), x1 = cell(x + 1 + edge, w);
-            opaque[y0 + x0] = opaque[y0 + x1] = opaque[y1 + x0] = opaque[y1 + x1] = 0;
+            // Usually one or two cells each way; more in a long, thin picture.
+            for (let row = y0; row <= y1; row += CELLS) for (let c = x0; c <= x1; c++) opaque[row + c] = 0;
         }
     }
 };

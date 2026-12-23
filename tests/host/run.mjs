@@ -1,3 +1,4 @@
+import {clearHoles} from '../../web/render/cover.js';
 import assert from 'node:assert/strict';
 import {makeRuntime} from './fakes.js';
 import {createOracle} from './oracle.js';
@@ -232,5 +233,20 @@ compareScenario('a redraw asked for by compiled code stops it too', {
         {target: 'A', hat: 'flag', id: 'loop', actions: [{op: 'foreverRedrawWord'}]}
     ]
 }, [{}, {}]);
+
+// Cells near a see-through pixel hide nothing, also where a cell is smaller than a pixel's surroundings.
+for (const [w, h] of [[256, 19], [19, 256], [256, 256], [16, 16]]) {
+    for (const [x, y] of [[w >> 1, h >> 1], [0, 0], [w - 1, h - 1], [w >> 2, h >> 1]]) {
+        const data = new Uint32Array(w * h).fill(0xffffffff), opaque = new Uint8Array(256).fill(1);
+        data[(y * w) + x] = 0;
+        clearHoles(opaque, data, w, h);
+        for (let dy = -3; dy <= 3; dy++) for (let dx = -3; dx <= 3; dx++) {
+            const px = x + dx, py = y + dy;
+            if (px < 0 || py < 0 || px >= w || py >= h) continue;
+            assert.equal(opaque[(Math.floor(py * 16 / h) * 16) + Math.floor(px * 16 / w)], 0, `hole at ${x},${y} of ${w}x${h}`);
+        }
+    }
+}
+console.log('ok - holes in costumes');
 
 console.log('scheduler comparison tests passed');
