@@ -101,7 +101,7 @@ export class HostRuntime {
             this.executableTargets.push(target);
             this.targetByPtr.set(target.ptr, target);
         }
-        this.executableTargets.sort((a, b) => a.layerOrder - b.layerOrder);
+        this.executableTargets.sort((a, b) => (b.isStage - a.isStage) || (a.layerOrder - b.layerOrder));
     }
 
     registerCostumeMetrics (count) {

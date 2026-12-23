@@ -780,11 +780,19 @@ class Renderer {
         const fbScaleY = this.canvas.height / this.stageHeight;
         const states = this._targetStates || (this._targetStates = []);
         const placeX = 2 / this.stageWidth, placeY = 2 / this.stageHeight;
-        let stageDrawn = false;
+        // The pen layer lies just above the backdrop, whether or not the backdrop has anything to show.
+        let penDrawn = false;
+        const drawPen = () => {
+            penDrawn = true;
+            this._flushInstances();
+            this._drawQuad(this.penTexture, this.stageWidth, this.stageHeight, this.stageWidth / 2, this.stageHeight / 2,
+                0, 0, 100, 100, fbScaleX >= 1 && fbScaleY >= 1);
+        };
         for (let i = 0; i < targetPtrs.length; i++) {
             const ptr = targetPtrs[i];
             const state = states[i] || (states[i] = this._newTargetState());
             this._targetState(v, ptr, state);
+            if (!state.isStage && !penDrawn) drawPen();
             const costume = this.costumes.costumes[state.globalCostume];
             if (!costume) continue;
             if (!state.visible && !state.isStage) continue;
@@ -794,30 +802,10 @@ class Renderer {
                 if (costume.imageLoaded === false) this.stale = true;
                 continue;
             }
-            if (state.isStage && !stageDrawn) {
-                this._flushInstances();
-                // The stage belongs below the pen layer, so draw already-collected lower items first,
-                // then the stage, then pen, then continue batching sprites.
-                this._addInstance(state, placeX, placeY, 0, 0);
-                this._flushInstances();
-                this._drawQuad(this.penTexture, this.stageWidth, this.stageHeight, this.stageWidth / 2, this.stageHeight / 2,
-                    0, 0, 100, 100, fbScaleX >= 1 && fbScaleY >= 1);
-                stageDrawn = true;
-                continue;
-            }
-            if (!stageDrawn && i === 0) {
-                // Defensive fallback for malformed input without a stage first: pen still stays behind sprites.
-                this._drawQuad(this.penTexture, this.stageWidth, this.stageHeight, this.stageWidth / 2, this.stageHeight / 2,
-                    0, 0, 100, 100, fbScaleX >= 1 && fbScaleY >= 1);
-                stageDrawn = true;
-            }
             this._addInstance(state, placeX, placeY, 0, 0);
         }
-        this._flushInstances();
-        if (!stageDrawn) {
-            this._drawQuad(this.penTexture, this.stageWidth, this.stageHeight, this.stageWidth / 2, this.stageHeight / 2,
-                0, 0, 100, 100, fbScaleX >= 1 && fbScaleY >= 1);
-        }
+        if (penDrawn) this._flushInstances();
+        else drawPen();
         this._drawBubbles(v, targetPtrs, fbScaleX, fbScaleY);
         this.drawStats.totalDrawCalls += this.drawStats.drawCalls;
         this.drawStats.totalStamps += this.drawStats.stamps;
