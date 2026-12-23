@@ -9,6 +9,8 @@ const LOAD_TIMEOUT_MS = 30000;
 const LIMIT_MS = 6000;
 const PERIOD_MS = 1000 / 30;
 const TIME_BOUND_MS = 20;
+// A frame reads the clock a few times however little it repeats; below this it made one pass or so.
+const REPEATS = 8;
 
 const fmt = (x, digits = 2) => x == null || !Number.isFinite(x) ? '-' : x.toFixed(digits);
 const markdownCell = value => String(value ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
@@ -21,18 +23,21 @@ export function frameStats(cpu, passes = [], skip = 0) {
     c.push(cpu[i]);
     if (passes[i] != null && Number.isFinite(passes[i])) p.push(passes[i]);
   }
-  if (!c.length) return { count: 0, cpuMean: null, cpuP95: null, passesMean: null, passesP95: null };
+  if (!c.length) return { count: 0, cpuMean: null, cpuMedian: null, cpuP95: null, cpuMax: null, passesMean: null, passesMedian: null, passesP95: null };
   return {
     count: c.length,
     cpuMean: round(c.reduce((a, b) => a + b, 0) / c.length, 3),
+    cpuMedian: round(median(c), 3),
     cpuP95: round(quantile(c, 0.95), 3),
+    cpuMax: round(Math.max(...c), 3),
     passesMean: p.length ? round(p.reduce((a, b) => a + b, 0) / p.length, 3) : null,
+    passesMedian: p.length ? round(median(p), 3) : null,
     passesP95: p.length ? round(quantile(p, 0.95), 3) : null,
   };
 }
 
 // Pure statistics, table and summary builder. Entries are { id, title, tw, bw };
-// an engine measurement has ok, error, cpuMean, cpuP95, passesMean, passesP95, errors.
+// an engine measurement has ok, error, the frameStats fields, errors.
 export function buildReport(entries) {
   const rows = entries.map(({ id, title, tw, bw }) => {
     const twOk = !!tw?.ok, bwOk = !!bw?.ok;
@@ -42,17 +47,18 @@ export function buildReport(entries) {
       if (!twOk) reasons.push(`TurboWarp failed${tw?.error ? `: ${tw.error}` : ''}`);
       if (!bwOk) reasons.push(`Bloodwarp failed${bw?.error ? `: ${bw.error}` : ''}`);
       note = reasons.join('; ');
-    } else if (tw.cpuMean == null || bw.cpuMean == null) {
+    } else if (tw.cpuMedian == null || bw.cpuMedian == null) {
       note = 'no frames after skip';
     } else {
-      usesAllTime = tw.cpuMean > TIME_BOUND_MS && bw.cpuMean > TIME_BOUND_MS;
+      usesAllTime = tw.cpuMedian > TIME_BOUND_MS && bw.cpuMedian > TIME_BOUND_MS &&
+        tw.passesMedian > REPEATS && bw.passesMedian > REPEATS;
       if (usesAllTime) {
-        if (tw.passesMean > 0 && bw.passesMean != null) ratio = bw.passesMean / tw.passesMean;
-        note = `uses all its time; passes/frame ${fmt(tw.passesMean)} -> ${fmt(bw.passesMean)}`;
-      } else if (bw.cpuMean > 0) {
-        ratio = tw.cpuMean / bw.cpuMean;
+        ratio = bw.passesMedian / tw.passesMedian;
+        note = `uses all its time; passes/frame ${fmt(tw.passesMedian, 0)} -> ${fmt(bw.passesMedian, 0)}`;
+      } else if (bw.cpuMedian > 0) {
+        ratio = tw.cpuMedian / bw.cpuMedian;
       } else {
-        note = 'Bloodwarp mean is zero';
+        note = 'Bloodwarp median is zero';
       }
     }
     const errNotes = [];
@@ -60,7 +66,7 @@ export function buildReport(entries) {
     if (bwOk && bw.errors?.length) errNotes.push(`BW errors ${bw.errors.length}`);
     if (errNotes.length) note = note ? `${note}; ${errNotes.join('; ')}` : errNotes.join('; ');
     const summary = result => result?.ok
-      ? { cpuMean: result.cpuMean, cpuP95: result.cpuP95, passesMean: result.passesMean, passesP95: result.passesP95, counted: result.counted }
+      ? { cpuMean: result.cpuMean, cpuMedian: result.cpuMedian, cpuP95: result.cpuP95, cpuMax: result.cpuMax, passesMedian: result.passesMedian, counted: result.counted }
       : null;
     return {
       id: String(id), title: title || '', usesAllTime,
@@ -82,16 +88,16 @@ export function buildReport(entries) {
   const lines = [
     '### Real-clock comparison',
     '',
-    '| id | title | TurboWarp ms (mean / p95) | Bloodwarp ms (mean / p95) | ratio | note |',
+    '| id | title | TurboWarp ms (median / p95 / max) | Bloodwarp ms (median / p95 / max) | ratio | note |',
     '| --- | --- | ---: | ---: | ---: | --- |',
   ];
   for (const row of rows) {
-    const twCell = row.tw ? `${fmt(row.tw.cpuMean)} / ${fmt(row.tw.cpuP95)}` : '-';
-    const bwCell = row.bw ? `${fmt(row.bw.cpuMean)} / ${fmt(row.bw.cpuP95)}` : '-';
+    const twCell = row.tw ? `${fmt(row.tw.cpuMedian)} / ${fmt(row.tw.cpuP95)} / ${fmt(row.tw.cpuMax)}` : '-';
+    const bwCell = row.bw ? `${fmt(row.bw.cpuMedian)} / ${fmt(row.bw.cpuP95)} / ${fmt(row.bw.cpuMax)}` : '-';
     const ratioCell = row.ratio == null ? '-' : `${fmt(row.ratio, 2)}x${row.usesAllTime ? ' (passes)' : ''}`;
     lines.push(`| ${markdownCell(row.id)} | ${markdownCell(row.title || '-')} | ${twCell} | ${bwCell} | ${ratioCell} | ${markdownCell(row.note)} |`);
   }
-  lines.push('', 'Ratios are TurboWarp ms / Bloodwarp ms; rows marked uses all its time show Bloodwarp passes / TurboWarp passes instead.', '');
+  lines.push('', 'Ratios compare medians, TurboWarp ms / Bloodwarp ms, so one long stall shows under max and not in the ratio; rows marked uses all its time show Bloodwarp passes / TurboWarp passes instead.', '');
   lines.push(`**Summary:** median ratio ${fmt(summary.medianRatio, 2)}x over ${summary.compared} compared projects; at least 2x: ${summary.atLeast2x}; at least 5x: ${summary.atLeast5x}; below 1x: ${summary.below1x}; failed: ${summary.failed}.`);
   return { rows, summary, markdown: lines.join('\n') };
 }
@@ -156,16 +162,16 @@ async function measure(browser, server, engine, id, { frames, skip }) {
       engine, id, ok,
       error: ok ? null : (raw.cpu.length <= skip ? `no frames after skip (${raw.cpu.length} stepped)` : 'no CPU samples'),
       errors, stepped: raw.cpu.length, counted: st.count,
-      cpuMean: st.cpuMean, cpuP95: st.cpuP95, passesMean: st.passesMean, passesP95: st.passesP95,
+      ...st,
       threads: raw.threads, wall_ms: Date.now() - started,
       samples: { cpu: raw.cpu, passes: raw.passes },
     };
   } catch (e) {
     return {
       engine, id, ok: false,
+      ...frameStats([]),
       error: String(e?.message ?? e).slice(0, 500),
       errors: [], stepped: 0, counted: 0,
-      cpuMean: null, cpuP95: null, passesMean: null, passesP95: null,
       wall_ms: Date.now() - started,
     };
   } finally {
@@ -190,7 +196,7 @@ async function main() {
       const tw = await measure(browser, server, 'tw', id, { frames, skip });
       const bw = await measure(browser, server, 'bw', id, { frames, skip });
       entries.push({ id, title, tw, bw });
-      console.error(`${id} tw ${tw.ok ? `${fmt(tw.cpuMean)}ms` : `FAILED ${tw.error}`} bw ${bw.ok ? `${fmt(bw.cpuMean)}ms` : `FAILED ${bw.error}`}`);
+      console.error(`${id} tw ${tw.ok ? `${fmt(tw.cpuMedian)}ms` : `FAILED ${tw.error}`} bw ${bw.ok ? `${fmt(bw.cpuMedian)}ms` : `FAILED ${bw.error}`}`);
     }
     const report = buildReport(entries);
     const outFile = opt.out ?? `out/real/${ids.length === 1 ? ids[0] : 'all'}.json`;
