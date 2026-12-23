@@ -1454,14 +1454,19 @@ pub fn rt_mod(n: f64, modulus: f64) -> f64 {
     // Any other positive modulus with a small quotient. Split in two halves, the modulus times
     // the quotient is exact, and so is each subtraction: this is the exact remainder.
     let size: f64 = n.abs()
-    if modulus > 1.0e-200 && modulus < 1.0e100 && size < modulus * 33554432.0 && (n >= 0.0 || n < -1.0e-200) {
-        if size < modulus { return (if n < 0.0 { n + modulus } else { n }) }
-        let q: f64 = (size / modulus).floor()
-        let high: f64 = std.f64.from_bits(modulus.to_bits() & 0xffff_ffff_f800_0000u64)
-        let rest: f64 = (size - q * high) - q * (modulus - high)
-        if rest < 0.0 { rest = rest + modulus }
-        if n >= 0.0 { return rest }
-        return (if rest == 0.0 { -0.0 } else { modulus - rest })
+    let step: f64 = modulus.abs()
+    if step > 1.0e-200 && step < 1.0e100 && size < step * 33554432.0 && size > 1.0e-200 {
+        let rest: f64 = size
+        if size >= step {
+            let q: f64 = (size / step).floor()
+            let high: f64 = std.f64.from_bits(step.to_bits() & 0xffff_ffff_f800_0000u64)
+            rest = (size - q * high) - q * (step - high)
+            if rest < 0.0 { rest = rest + step }
+        }
+        if n < 0.0 { rest = -rest }
+        // Take the sign of the modulus, as the division by it would show.
+        if rest != 0.0 && (rest < 0.0) != (modulus < 0.0) { return rest + modulus }
+        return rest
     }
     let result: f64 = n % modulus
     if result / modulus < 0.0 { result + modulus } else { result }

@@ -6,7 +6,7 @@
 /// の2つを作り、式の根で1回だけNaNを調べて選ぶ。
 namespace bwc
 
-const FNAN: f64 = std.f64.NAN
+pub const FNAN: f64 = std.f64.NAN
 
 /// 変数の番地を積み、メモリ命令に付けるオフセットを返す
 pub fn vaddr(mut c: C, v: u64) -> u64 {
@@ -1121,7 +1121,7 @@ fn wordy(c: C, i: u64) -> bool {
 /// いつも文字列の値。数値として読むとNaNでなく0になるので、数値だけの比較には回せない
 fn texty(o: Op) -> bool { o is .Str | .Join | .Letter | .Answer | .CosName | .BackName | .User }
 
-fn slow_op(o: Op) -> u64 { if o == Op.Eq { FEQ } else { if o == Op.Lt { RT_LT } else { RT_GT } } }
+fn slow_op(o: Op) -> u64 { if o == Op.Eq { FEQ } else { if o == Op.Lt { FLT } else { FGT } } }
 
 /// 空白・制御文字・符号・点でない1文字の文字列か1桁の数の定数なら、小文字にしたその文字。でなければ0
 fn one_char(c: C, i: u64) -> u64 {

@@ -10,7 +10,9 @@ pub const FNUM: u64 = IMPORTS + 5
 pub const FEQ: u64 = IMPORTS + 6
 pub const FCANON: u64 = IMPORTS + 7
 pub const FDIGIT: u64 = IMPORTS + 8
-pub const FIRST: u64 = IMPORTS + 9
+pub const FLT: u64 = IMPORTS + 9
+pub const FGT: u64 = IMPORTS + 10
+pub const FIRST: u64 = IMPORTS + 11
 
 fn label(mut c: C) -> u64 {
     c.labels += 1
@@ -1258,7 +1260,7 @@ fn helpers(mut c: C) {
     c.i32(0)
     c.b(0x0B)
     finish(mut c, "iii>i", 3)
-    // 剰余: 0以上で割る数より小さければそのまま、どちらも0以上のi32なら整数で計算する
+    // 剰余: 0以上で割る数より小さければそのまま
     begin(mut c, 2)
     c.get_(0)
     c.f64(0.0)
@@ -1271,44 +1273,61 @@ fn helpers(mut c: C) {
     c.get_(0)
     c.b(0x0F)
     end(mut c)
-    let a = local(mut c, TI)
-    let b = local(mut c, TI)
+    // 商が小さければ、割る数を上下に分けると商との積も引き算も誤差なしになる(rt_modと同じ計算)
+    let q = local(mut c, TD)
+    let high = local(mut c, TD)
+    let rest = local(mut c, TD)
     c.get_(0)
-    c.b(0xFC)
-    c.b(2)
-    c.tee_(a)
-    c.b(0xB7)
-    c.b(0xBD)
+    c.f64(0.0)
+    c.b(0x66)
+    c.get_(1)
+    c.f64(0.0000000001)
+    c.b(0x64)
+    c.b(0x71)
+    c.get_(1)
+    c.f64(10000000000.0)
+    c.b(0x63)
+    c.b(0x71)
     c.get_(0)
+    c.get_(1)
+    c.b(0xA3)
+    c.b(0x9C)
+    c.tee_(q)
+    c.f64(33554432.0)
+    c.b(0x63)
+    c.b(0x71)
+    if_(mut c)
+    c.get_(0)
+    c.get_(q)
+    c.get_(1)
     c.b(0xBD)
-    c.b(0x51)
+    c.i64(0xffff_ffff_f800_0000 >> 27)
+    c.i64(27)
+    c.b(0x86)
+    c.b(0x83)
+    c.b(0xBF)
+    c.tee_(high)
+    c.b(0xA2)
+    c.b(0xA1)
+    c.get_(q)
     c.get_(1)
-    c.b(0xFC)
-    c.b(2)
-    c.tee_(b)
-    c.b(0xB7)
+    c.get_(high)
+    c.b(0xA1)
+    c.b(0xA2)
+    c.b(0xA1)
+    c.tee_(rest)
+    c.get_(rest)
     c.get_(1)
-    c.b(0x61)
-    c.b(0x71)
-    c.get_(a)
-    c.i32(0)
-    c.b(0x4E)
-    c.b(0x71)
-    c.get_(b)
-    c.i32(0)
-    c.b(0x4A)
-    c.b(0x71)
-    c.b(0x04)
-    c.b(TD)
-    c.get_(a)
-    c.get_(b)
-    c.b(0x70)
-    c.b(0xB7)
-    c.b(0x05)
+    c.b(0xA0)
+    c.get_(rest)
+    c.f64(0.0)
+    c.b(0x66)
+    c.b(0x1B)
+    c.b(0x0F)
+    end(mut c)
     c.get_(0)
     c.get_(1)
     c.call_(RT_MOD)
-    c.b(0x0B)
     finish(mut c, "ff>f", 2)
     // 100回に1回だけ時計を見て、500ms以上たっていれば1
     begin(mut c, 0)
@@ -1450,6 +1469,50 @@ fn leave(mut c: C, x: i64) {
     end(mut c)
 }
 
+/// 2つの引数がどちらも、数値か、もう数値として読んである文字列なら、opで比べて返す。
+/// 読みが0の文字列は、空白だけかもしれない(その場合は数値でない扱い)ので含めない
+fn numbers(mut c: C, op: u8) {
+    let v = [local(mut c, TD), local(mut c, TD)]
+    for k in 0..2u64 {
+        c.get_(k)
+        c.b(0xBF)
+        c.set_(v[k])
+        c.get_(k)
+        c.i64(TAG_STR - 1)
+        c.b(0x56)
+        if_(mut c)
+        at_text(mut c, k)
+        c.mem(F64LD, 8)
+        c.f64(FNAN)
+        at_text(mut c, k)
+        c.mem(I32LD8, 4)
+        c.b(0x1B)
+        c.tee_(v[k])
+        c.f64(FNAN)
+        c.get_(v[k])
+        c.f64(0.0)
+        c.b(0x62)
+        c.b(0x1B)
+        c.set_(v[k])
+        end(mut c)
+    }
+    // どちらかがNaNなら比べられない
+    for k in 0..2u64 {
+        c.get_(v[k])
+        c.get_(v[k])
+        c.b(0x61)
+    }
+    c.b(0x71)
+    if_(mut c)
+    c.get_(v[0])
+    c.get_(v[1])
+    c.b(op)
+    c.b(0x0F)
+    end(mut c)
+    free(mut c, TD, v[0])
+    free(mut c, TD, v[1])
+}
+
 /// 文字列をよく使う形だけその場で片付け、残りをrtへ回す3つの関数。
 /// 文字列の+4の下位8ビットは、数値としての読みの控えの状態: 0 まだ読んでいない 1 数値 2 数値でない 3 その数値の表示そのもの 4 数値だが表示とは違う。控えは+8
 fn texts(mut c: C) {
@@ -1527,6 +1590,7 @@ fn texts(mut c: C) {
         end(mut c)
         end(mut c)
     }
+    numbers(mut c, 0x61)
     // 真偽値と有限の数値は、数値どうしで比べる
     for k in 0..2u64 {
         c.get_(k)
@@ -1649,6 +1713,45 @@ fn texts(mut c: C) {
     c.call_(RT_LETTER_32)
     c.call_(FNUM)
     finish(mut c, "fI>f", 2)
+    // lt, gt
+    for k in 0..2u64 {
+        begin(mut c, 2)
+        numbers(mut c, if k == 0 { 0x63 } else { 0x64 })
+        // 空文字はどんな値より小さく、空文字どうしは等しい
+        for j in 0..2u64 {
+            c.get_(j)
+            c.i64(TAG_STR - 1)
+            c.b(0x56)
+            if_(mut c)
+            at_text(mut c, j)
+            c.mem(I32LD, 0)
+            c.b(0x45)
+            if_(mut c)
+            if j == k {
+                // 残りが空文字でなければ真
+                c.get_(1 - j)
+                c.i64(TAG_STR - 1)
+                c.b(0x56)
+                if_(mut c)
+                at_text(mut c, 1 - j)
+                c.mem(I32LD, 0)
+                c.i32(0)
+                c.b(0x47)
+                c.b(0x0F)
+                end(mut c)
+                c.i32(1)
+            } else {
+                c.i32(0)
+            }
+            c.b(0x0F)
+            end(mut c)
+            end(mut c)
+        }
+        c.get_(0)
+        c.get_(1)
+        c.call_(if k == 0 { RT_LT } else { RT_GT })
+        finish(mut c, "II>i", 2)
+    }
 }
 
 pub fn emit(mut c: C) -> Vec<u8> {

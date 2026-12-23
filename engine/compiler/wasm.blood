@@ -302,9 +302,9 @@ pub fn module(mut c: C, scripts: u64, run: u64, spin: u64, start: u64) -> Vec<u8
 /// 関数名。プロファイラとスタックトレースのため
 fn names(c: C) -> Vec<u8> {
     let b: Vec<u8> = []
-    leb(mut b, 9 + c.scripts.len() + c.ps.len())
-    let fixed = ["start", "run", "mod", "stuck", "spin", "num", "eq", "canon", "digit"]
-    for i in 0..9u64 {
+    leb(mut b, 11 + c.scripts.len() + c.ps.len())
+    let fixed = ["start", "run", "mod", "stuck", "spin", "num", "eq", "canon", "digit", "lt", "gt"]
+    for i in 0..11u64 {
         leb(mut b, FSTART + i)
         name(mut b, fixed[i])
     }
