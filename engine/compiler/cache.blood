@@ -26,8 +26,15 @@ fn data_of(mut c: C, v: u64) -> u64 {
     c.locd[v]
 }
 
+/// 中身の番地がずっと変わらないリストか(クローンごとの複製があるものを除く)
+fn still(c: C, v: u64) -> bool { c.vs[v].fixed && c.vs[v].data != 0 && !c.ts[c.vs[v].t].clonable }
+
 /// 変数の値(f64のビット)か、リストの長さ(i32)を積む
 pub fn read(mut c: C, v: u64) {
+    if c.vs[v].list && c.vs[v].fixed {
+        c.i32(c.vs[v].n.to_i64())
+        return
+    }
     if (c.have[v] & 1) != 0 {
         c.get_(c.loc[v])
         return
@@ -42,6 +49,10 @@ pub fn read(mut c: C, v: u64) {
 
 /// リストの中身の番地を積む
 pub fn read_data(mut c: C, v: u64) {
+    if still(c, v) {
+        c.addr(c.vs[v].data)
+        return
+    }
     if (c.have[v] & 2) != 0 {
         c.get_(c.locd[v])
         return
@@ -56,7 +67,7 @@ pub fn read_data(mut c: C, v: u64) {
 
 /// 分岐に入る前に、中身の番地をローカルへ入れておく
 pub fn need_data(mut c: C, v: u64) {
-    if c.cold || (c.have[v] & 2) != 0 { return }
+    if c.cold || (c.have[v] & 2) != 0 || still(c, v) { return }
     read_data(mut c, v)
     c.b(0x1A)
 }
@@ -154,15 +165,52 @@ pub fn before_call(mut c: C, p: u64) {
 
 pub fn forget(mut c: C, v: u64) { c.have[v] = 0 }
 
+/// リストvの、覚えている要素を忘れる
+pub fn drop_items(mut c: C, v: u64) {
+    let n = c.vs.len()
+    for i in 0..c.els.len() { if c.els[i].v == v && n + i < c.have.len() { c.have[n + i] = 0 } }
+}
+
+/// リストvのk番目を覚える場所。els の番号で、印はhaveの変数の後ろに並ぶ。多すぎるときはNONE
+pub fn item_at(mut c: C, v: u64, k: u64) -> u64 {
+    for i in 0..c.els.len() { if c.els[i].v == v && c.els[i].k == k { return i } }
+    if c.els.len() >= 300 { return NONE }
+    c.lt.push(TD)
+    c.els.push(El { v: v, k: k, loc: c.np + c.lt.len() - 1 })
+    c.els.len() - 1
+}
+
+pub fn item_known(c: C, i: u64) -> bool { i != NONE && c.vs.len() + i < c.have.len() && c.have[c.vs.len() + i] != 0 }
+
+/// 積まれた値(f64)を覚える
+pub fn item_keep(mut c: C, i: u64) {
+    c.set_(c.els[i].loc)
+    item_mark(mut c, i)
+}
+
+pub fn item_mark(mut c: C, i: u64) {
+    while c.have.len() <= c.vs.len() + i { c.have.push(0) }
+    c.have[c.vs.len() + i] = 1
+}
+
+/// リストの長さが分かっていればそれ、なければNONE。haveの8ビット目から上に長さ+1が入る
+pub fn length(c: C, v: u64) -> u64 {
+    if c.vs[v].fixed { return c.vs[v].n }
+    if (c.have[v] >> 8) == 0 { NONE } else { (c.have[v] >> 8) - 1 }
+}
+
+pub fn set_length(mut c: C, v: u64, n: u64) { c.have[v] = (c.have[v] & 255) | (if n == NONE { 0 } else { (n + 1) << 8 }) }
+
 pub fn forget_all(mut c: C) { for i in 0..c.have.len() { c.have[i] = 0 } }
 
 /// 合流: どちらの道でも有効なものだけ残す
 pub fn meet(mut c: C, other: Vec<u64>) {
     for i in 0..c.have.len() {
-        let both = c.have[i] & other[i] & 3
-        let late = (c.have[i] | other[i]) & 4
+        let that = if i < other.len() { other[i] } else { 0 }
+        let both = c.have[i] & that & 3
+        let late = (c.have[i] | that) & 4
         if late != 0 && (both & 1) == 0 { trap_merge() }
-        c.have[i] = both | late
+        c.have[i] = both | late | (if (c.have[i] >> 8) == (that >> 8) { that >> 8 << 8 } else { 0 })
     }
 }
 
@@ -177,6 +225,7 @@ fn trap_merge() {
 pub fn after_call(mut c: C, p: u64) {
     let n = c.vs.len() + 1
     for i in 0..(n - 1) { if c.mods[p * n + i] { c.have[i] = 0 } }
+    for i in 0..c.els.len() { if c.pokes[p * n + c.els[i].v] && n - 1 + i < c.have.len() { c.have[n - 1 + i] = 0 } }
 }
 
 /// 手続きごとに、書き換えうるもの(mods)と触るもの(acc)を、呼び先もたどって求める。
@@ -185,6 +234,7 @@ pub fn mod_sets(mut c: C) {
     let n = c.vs.len() + 1
     c.mods = Vec.filled<bool>(n * c.ps.len(), false)
     c.acc = Vec.filled<bool>(n * c.ps.len(), false)
+    c.pokes = Vec.filled<bool>(n * c.ps.len(), false)
     // 呼び出し関係は walk が表を見て足すので、変わらなくなるまで繰り返す
     c.changed = true
     while c.changed {
@@ -195,6 +245,10 @@ pub fn mod_sets(mut c: C) {
             for i in 0..n {
                 if (m[i] & 6) != 0 && !c.mods[p * n + i] {
                     c.mods[p * n + i] = true
+                    c.changed = true
+                }
+                if (m[i] & 38) != 0 && !c.pokes[p * n + i] {
+                    c.pokes[p * n + i] = true
                     c.changed = true
                 }
                 if m[i] != 0 && !c.acc[p * n + i] {
@@ -211,7 +265,7 @@ pub fn quiet(o: Sp) -> bool {
     o is .Set | .Push | .Del | .DelAll | .Insert | .Replace | .If | .Repeat | .Forever | .Until | .While | .For | .StopThis | .Return | .Call | .Goto | .Move | .Dir | .RotStyle | .Costume | .NextCostume | .Effect | .EffectAdd | .EffectsClear | .Size | .SizeAdd | .Show | .Hide | .PenClear | .PenDown | .PenUp | .PenStamp | .PenSize | .PenSizeAdd | .PenColor | .PenParam | .PenParamAdd
 }
 
-/// 文の列が触るもの。1: 読む 2: この関数が書く(ローカルも更新される) 4: 知らないうちに変わる(呼び出し・挿入・削除) 8: 中身を読む 16: 呼び先が触る
+/// 文の列が触るもの。1: 読む 2: この関数が書く(ローカルも更新される) 4: 知らないうちに変わる(呼び出し・挿入・削除) 8: 中身を読む 16: 呼び先が触る 32: 要素を書き換える
 pub fn walk(c: C, head: u64, mut m: Vec<u64>) {
     let i = head
     while i != 0 {
@@ -237,7 +291,7 @@ pub fn walk(c: C, head: u64, mut m: Vec<u64>) {
                 see(c, s.c, mut m)
             }
             .Replace => {
-                m[s.a] |= 9
+                m[s.a] |= 41
                 see(c, s.b, mut m)
                 see(c, s.c, mut m)
             }
@@ -288,6 +342,7 @@ fn see_call(c: C, k: u64, mut m: Vec<u64>) {
     let n = c.vs.len() + 1
     for i in 0..n {
         if c.mods[p * n + i] { m[i] |= 4 }
+        if c.pokes[p * n + i] { m[i] |= 32 }
         if c.acc[p * n + i] { m[i] |= 16 }
     }
 }
@@ -317,12 +372,15 @@ fn see(c: C, i: u64, mut m: Vec<u64>) {
 pub fn enter_loop(mut c: C, m: Vec<u64>) -> Vec<u64> {
     let budget: u64 = 64
     split(mut c, m)
+    for i in 0..c.els.len() { if (m[c.els[i].v] & 38) != 0 && c.vs.len() + i < c.have.len() { c.have[c.vs.len() + i] = 0 } }
     for i in 0..c.vs.len() {
+        if c.vs[i].list && (m[i] & 2) != 0 { set_length(mut c, i, NONE) }
         if (m[i] & 4) != 0 {
             c.have[i] = 0
             continue
         }
         // 書くだけの変数も読み込んでおけば、ループの中では一度もメモリへ書かずに済む
+        if c.vs[i].list && c.vs[i].fixed && still(c, i) { continue }
         let held = !c.sm && !c.vs[i].list && (m[i] & 2) != 0
         if budget > 0 && ((m[i] & 1) != 0 || held) && (c.have[i] & 1) == 0 {
             read(mut c, i)

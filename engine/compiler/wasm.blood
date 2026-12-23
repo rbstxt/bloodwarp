@@ -213,8 +213,11 @@ pub fn begin(mut c: C, np: u64) {
     c.slots = 0
     c.cold = false
     c.solo = false
+    c.tight = false
+    c.argn.clear()
     c.again = NONE
     let n = c.vs.len()
+    c.els.clear()
     c.have = Vec.filled<u64>(n, 0)
     c.loc = Vec.filled<u64>(n, NONE)
     c.locd = Vec.filled<u64>(n, NONE)
@@ -299,9 +302,9 @@ pub fn module(mut c: C, scripts: u64, run: u64, spin: u64, start: u64) -> Vec<u8
 /// 関数名。プロファイラとスタックトレースのため
 fn names(c: C) -> Vec<u8> {
     let b: Vec<u8> = []
-    leb(mut b, 5 + c.scripts.len() + c.ps.len())
-    let fixed = ["start", "run", "mod", "stuck", "spin"]
-    for i in 0..4u64 {
+    leb(mut b, 9 + c.scripts.len() + c.ps.len())
+    let fixed = ["start", "run", "mod", "stuck", "spin", "num", "eq", "canon", "digit"]
+    for i in 0..9u64 {
         leb(mut b, FSTART + i)
         name(mut b, fixed[i])
     }

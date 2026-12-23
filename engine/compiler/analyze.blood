@@ -179,6 +179,11 @@ fn json_value(mut c: C, k: u64, r: R, keep: bool) -> u64 {
 }
 
 fn layout(mut c: C) {
+    // 長さの変わらないリスト: 追加・削除・挿入がどこにもないもの
+    for i in 1..c.ss.len() {
+        let s = c.ss[i]
+        if s.op is .Push | .Del | .DelAll | .Insert { c.vs[s.a].fixed = false }
+    }
     // 先頭16バイトは使わない(0番地を避ける)
     c.img.resize_u8(16, 0)
     for i in 0..c.strs.len() { let _ = str_value(mut c, i) }
@@ -238,6 +243,7 @@ fn layout(mut c: C) {
     align(mut c)
     for b in c.blank {
         putrel(mut c, b.s, c.img.len() + c.zeros)
+        for i in 0..c.vs.len() { if c.vs[i].list && c.ts[c.vs[i].t].vars + c.vs[i].off == b.s { c.vs[i].data = c.img.len() + c.zeros } }
         c.zeros += b.e * 8
     }
 }
@@ -268,6 +274,7 @@ fn list(mut c: C, i: u64, at: u64) {
     let blank = all_zero(c, j)
     if blank != 0 {
         c.vs[i].m = 1
+        c.vs[i].n = blank
         put32(mut c, at + 4, blank)
         put32(mut c, at + 8, blank)
         c.blank.push(R { s: at, e: blank })
@@ -326,6 +333,8 @@ fn list(mut c: C, i: u64, at: u64) {
     let d = c.img.len()
     for x in xs { c.img.push_u64_le(x) }
     if (m & 56) != 0 { for q in 0..xs.len() { if xs[q] >= TAG_STR { c.imgrel.push(d + q * 8) } } }
+    c.vs[i].n = xs.len()
+    c.vs[i].data = d
     putrel(mut c, at, d)
     put32(mut c, at + 4, xs.len())
     put32(mut c, at + 8, xs.len())
@@ -384,13 +393,16 @@ fn grow(mut c: C, v: u64, m: u64) {
 /// 入れたあとの種類。storedが数値へ直すことがある
 fn kept(c: C, i: u64) -> u64 { c.ns[i].m | (if strung(c, i) { 1 } else { 0 }) }
 
+/// 必ずある要素か: 長さの変わらないリストの、範囲内の定数の番号
+fn present(c: C, n: N) -> bool { c.vs[n.a].fixed && fixed_index(c, n.b) && c.ns[n.b].f < (c.vs[n.a].n + 1).to_f64() }
+
 fn kinds(mut c: C) {
     for i in 0..c.ns.len() {
         let n = c.ns[i]
         let m = n.m
         match n.op {
             .Var => { m = c.vs[n.a].m }
-            .Get => { m = c.vs[n.a].m | 8 }
+            .Get => { m = c.vs[n.a].m | (if present(c, n) { 0 } else { 8 }) }
             .Arg => { m = c.params[n.a].m }
             .Add | .Sub => {
                 let a = numk(c.ns[n.a].m)
@@ -443,8 +455,12 @@ fn call_kinds(mut c: C, k: u64) {
     }
 }
 
+/// 引数が演算の中に何度出てくるか
+fn uses(mut c: C, i: u64) { if c.ns[i].op == Op.Arg { c.used_args[c.ns[i].a] += 1 } }
+
 /// bail: 速い数値計算がNaN(=やり直しの合図)を出しうるか。imp: 2回評価してはいけないものを含むか
 fn flags(mut c: C) {
+    c.used_args = Vec.filled<u64>(c.params.len(), 0)
     for i in 0..c.ns.len() {
         let n = c.ns[i]
         let b = false
@@ -452,15 +468,18 @@ fn flags(mut c: C) {
         match n.op {
             .Var | .Arg | .X | .Y => { b = (n.m & 60) != 0 }
             .Get => {
-                b = true
+                b = (n.m & 60) != 0
                 p = c.imp[n.b]
             }
             .Add | .Sub | .Mul | .Div | .Mod => {
-                b = c.bail[n.a] || c.bail[n.b] || (n.m & 4) != 0
+                uses(mut c, n.a)
+                uses(mut c, n.b)
+                b = shaky(c, n.a) || shaky(c, n.b) || (n.m & 4) != 0
                 p = c.imp[n.a] || c.imp[n.b]
             }
             .Round | .Abs | .Floor | .Ceil | .Sqrt | .Sin | .Cos | .Tan | .Asin | .Acos | .Atan | .Ln | .Log | .Exp | .Pow10 => {
-                b = c.bail[n.a] || (n.m & 4) != 0
+                uses(mut c, n.a)
+                b = shaky(c, n.a) || (n.m & 4) != 0
                 p = c.imp[n.a]
             }
             .Lt | .Gt | .Eq | .And | .Or => { p = c.imp[n.a] || c.imp[n.b] }

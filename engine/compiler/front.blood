@@ -68,7 +68,7 @@ fn variable(mut c: C, id: R, name: R, list: bool) -> u64 {
 }
 
 pub fn add_var(mut c: C, t: u64, id: R, name: R, list: bool, init: u64) -> u64 {
-    c.vs.push(V { t: t, id: id, name: name, list: list, off: 0, m: if init == 0 && !list { 1 } else { 0 }, init: init, keep: false, nogen: false })
+    c.vs.push(V { t: t, id: id, name: name, list: list, off: 0, m: if init == 0 && !list { 1 } else { 0 }, init: init, keep: false, nogen: false, fixed: list, n: 0, data: 0 })
     c.insert(tg(t, 1), id, c.vs.len() - 1)
     c.vs.len() - 1
 }

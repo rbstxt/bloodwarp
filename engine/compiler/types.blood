@@ -36,7 +36,7 @@ pub enum Sp {
 pub struct S { op: Sp, a: u64, b: u64, c: u64, d: u64, y: bool, nx: u64 }
 
 @derive(Copy)
-pub struct V { t: u64, id: R, name: R, list: bool, off: u64, m: u64, init: u64, keep: bool, nogen: bool }
+pub struct V { t: u64, id: R, name: R, list: bool, off: u64, m: u64, init: u64, keep: bool, nogen: bool, fixed: bool, n: u64, data: u64 }
 
 @derive(Copy)
 pub struct Target { j: u64, stage: bool, vars: u64, size: u64, at: u64, clonable: bool, cbase: u64, ccount: u64, def: u64 }
@@ -60,6 +60,10 @@ pub struct Str { r: R, at: u64 }
 @derive(Copy)
 pub struct Fix { pos: u64, nest: u64, place: u64, label: u64 }
 
+/// リストvのk番目(0始まり)の値を覚えておくローカル
+@derive(Copy)
+pub struct El { v: u64, k: u64, loc: u64 }
+
 @derive(Copy)
 pub struct ListData { v: u64, at: u64, n: u64, num: bool }
 
@@ -67,12 +71,12 @@ pub struct C {
     src: Vec<u8>, js: Vec<J>, tab: Vec<Slot>, used: u64,
     ns: Vec<N>, ss: Vec<S>, vs: Vec<V>, ts: Vec<Target>, ps: Vec<P>, params: Vec<Param>, args: Vec<u64>, scripts: Vec<Script>, strs: Vec<Str>, lists: Vec<ListData>,
     t: u64, p: u64, warp: bool, timer: bool, changed: bool, conflict: bool,
-    bail: Vec<bool>, imp: Vec<bool>,
+    bail: Vec<bool>, imp: Vec<bool>, used_args: Vec<u64>, argn: Vec<u64>, tight: bool,
     img: Vec<u8>, imgrel: Vec<u64>, names: u64, zeros: u64, blank: Vec<R>,
     o: Vec<u8>, rel: Vec<u64>, code: Vec<u8>, coderel: Vec<u64>, nfun: u64,
     lt: Vec<u8>, fi: Vec<u64>, fl: Vec<u64>, fd: Vec<u64>, np: u64, vl: u64, ti: Vec<u64>, tl: Vec<u64>, td: Vec<u64>,
     sm: bool, st: u64, noisy: u64, slots: u64, nest: u64, labels: u64, places: Vec<u64>, starts: Vec<u64>, fixes: Vec<Fix>, inproc: bool, retv: bool,
-    have: Vec<u64>, loc: Vec<u64>, locd: Vec<u64>, cold: bool, solo: bool, again: u64, mods: Vec<bool>, acc: Vec<bool>,
+    have: Vec<u64>, loc: Vec<u64>, locd: Vec<u64>, cold: bool, solo: bool, again: u64, mods: Vec<bool>, acc: Vec<bool>, pokes: Vec<bool>, els: Vec<El>,
     types: Vec<Vec<u8>>, ftypes: Vec<u64>,
     tys: Vec<u32>, endst: Vec<Vec<u32>>, pstat: Vec<u8>,
     info: Vec<u8>, inforel: Vec<u64>, unsup: Vec<R>
@@ -85,10 +89,10 @@ pub const TAG_STR: u64 = 0xFFFA_0000_0000_0000
 pub fn C.new(move src: Vec<u8>) -> C {
     C { src: move src, js: [], tab: Vec.filled<Slot>(4096, Slot { h: 0, tag: 0, r: R { s: 0, e: 0 }, v: 0 }), used: 0,
         ns: [], ss: [], vs: [], ts: [], ps: [], params: [], args: [], scripts: [], strs: [], lists: [],
-        t: 0, p: NONE, warp: false, timer: false, changed: false, conflict: false, bail: [], imp: [],
+        t: 0, p: NONE, warp: false, timer: false, changed: false, conflict: false, bail: [], imp: [], used_args: [], argn: [], tight: false,
         img: [], imgrel: [], names: 0, zeros: 0, blank: [], o: [], rel: [], code: [], coderel: [], nfun: 0,
         lt: [], fi: [], fl: [], fd: [], np: 0, vl: 0, ti: [], tl: [], td: [],
         sm: false, st: 0, noisy: 0, slots: 0, nest: 0, labels: 0, places: [], starts: [], fixes: [], inproc: false, retv: false,
-        have: [], loc: [], locd: [], cold: false, solo: false, again: NONE, mods: [], acc: [],
+        have: [], loc: [], locd: [], cold: false, solo: false, again: NONE, mods: [], acc: [], pokes: [], els: [],
         types: [], ftypes: [], tys: [], endst: [], pstat: [], info: [], inforel: [], unsup: [] }
 }

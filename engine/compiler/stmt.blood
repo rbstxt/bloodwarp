@@ -6,7 +6,11 @@ pub const FRUN: u64 = IMPORTS + 1
 pub const FMOD: u64 = IMPORTS + 2
 pub const FSTUCK: u64 = IMPORTS + 3
 pub const FSPIN: u64 = IMPORTS + 4
-pub const FIRST: u64 = IMPORTS + 5
+pub const FNUM: u64 = IMPORTS + 5
+pub const FEQ: u64 = IMPORTS + 6
+pub const FCANON: u64 = IMPORTS + 7
+pub const FDIGIT: u64 = IMPORTS + 8
+pub const FIRST: u64 = IMPORTS + 9
 
 fn label(mut c: C) -> u64 {
     c.labels += 1
@@ -239,9 +243,19 @@ fn put(mut c: C, h: (u64, bool)) {
     c.mem(if h.1 { F64ST } else { I64ST }, 0)
 }
 
+/// 持っている値をリストlのk番目として覚える
+fn learn(mut c: C, l: u64, k: u64, h: (u64, bool)) {
+    let at = item_at(mut c, l, k)
+    if at == NONE { return }
+    c.get_(h.0)
+    if !h.1 { c.b(0xBF) }
+    item_keep(mut c, at)
+}
+
 fn push(mut c: C, l: u64, x: u64) {
     let m = c.ns[x].m
     let h = hold(mut c, x)
+    let n = length(c, l)
     need_data(mut c, l)
     read(mut c, l)
     let off = vaddr(mut c, l)
@@ -271,10 +285,50 @@ fn push(mut c: C, l: u64, x: u64) {
     read(mut c, l)
     c.b(0x1A)
     end(mut c)
+    if n == NONE { drop_items(mut c, l) } else {
+        set_length(mut c, l, n + 1)
+        if n < 1000000 { learn(mut c, l, n, h) }
+    }
+    drop_held(mut c, h)
+}
+
+/// 決まった番号の要素を書き換える。範囲外なら何も起きない
+fn replace_at(mut c: C, l: u64, k: u64, x: u64) {
+    let m = c.ns[x].m
+    let h = hold(mut c, x)
+    let n = length(c, l)
+    if n == NONE || k < n {
+        if n == NONE {
+            need_data(mut c, l)
+            c.i32(k.to_i64())
+            read(mut c, l)
+            c.b(0x49)
+            if_(mut c)
+        }
+        read_data(mut c, l)
+        c.get_(h.0)
+        c.mem(if h.1 { F64ST } else { I64ST }, k * 8)
+        unmark(mut c, l, h, m)
+        learn(mut c, l, k, h)
+        if n == NONE {
+            let at = item_at(mut c, l, k)
+            if at != NONE {
+                else_(mut c)
+                nothing(mut c)
+                item_keep(mut c, at)
+            }
+            end(mut c)
+        }
+    }
     drop_held(mut c, h)
 }
 
 fn replace(mut c: C, l: u64, i: u64, x: u64) {
+    let k = place_of(c, i)
+    if k != NONE {
+        replace_at(mut c, l, k, x)
+        return
+    }
     let m = c.ns[x].m
     let t = local(mut c, TI)
     pre(mut c, i)
@@ -301,6 +355,7 @@ fn replace(mut c: C, l: u64, i: u64, x: u64) {
     held(mut c, h)
     c.call_(RT_LIST_REPLACE)
     end(mut c)
+    drop_items(mut c, l)
     free(mut c, TI, t)
     drop_held(mut c, h)
 }
@@ -318,6 +373,8 @@ fn clear(mut c: C, l: u64) {
     c.i32(1)
     c.b(0x72)
     c.mem(I32ST, off + 12)
+    drop_items(mut c, l)
+    set_length(mut c, l, 0)
 }
 
 /// 反復回数をi64で積む: i=x; i>=0.5; i-- の回数
@@ -441,11 +498,14 @@ fn one_stmt(mut c: C, i: u64) {
                     note(mut c, s.a)
                     c.mem(I32ST, off + 4)
                     end(mut c)
+                    drop_items(mut c, s.a)
+                    set_length(mut c, s.a, NONE)
                 } else {
                     laddr(mut c, s.a)
                     val(mut c, s.b)
                     c.call_(RT_LIST_DELETE)
                     forget(mut c, s.a)
+                    drop_items(mut c, s.a)
                 }
             }
         }
@@ -455,6 +515,7 @@ fn one_stmt(mut c: C, i: u64) {
             stored(mut c, s.c)
             c.call_(RT_LIST_INSERT)
             forget(mut c, s.a)
+            drop_items(mut c, s.a)
         }
         .If => branch(mut c, s),
         .Repeat => repeat(mut c, s),
@@ -1129,8 +1190,26 @@ fn script(mut c: C, i: u64) {
     c.scripts[i].frame = if s.y { 16 + c.slots * 8 } else { 0 }
 }
 
+/// 数値でないかもしれない引数を何度も計算に使うなら、数値にしたものを頭で1回だけ作っておく
+fn copy_args(mut c: C) {
+    let p = c.ps[c.p]
+    for i in 0..p.an {
+        let m = c.params[p.a0 + i].m
+        if (m & 60) == 0 || c.used_args[p.a0 + i] < 2 {
+            c.argn.push(NONE)
+            continue
+        }
+        let t = local(mut c, TD)
+        c.get_(1 + i)
+        cast(mut c, m)
+        c.set_(t)
+        c.argn.push(t)
+    }
+}
+
 fn body(mut c: C, t: u64, warp: bool, y: bool, np: u64, args: u64, first: u64, sig: str) {
     head(mut c, t, warp, y, np, args)
+    if !y && c.p != NONE { copy_args(mut c) }
     if y {
         let l = label(mut c)
         place(mut c, l)
@@ -1179,8 +1258,19 @@ fn helpers(mut c: C) {
     c.i32(0)
     c.b(0x0B)
     finish(mut c, "iii>i", 3)
-    // 剰余: どちらも0以上のi32なら整数で計算する
+    // 剰余: 0以上で割る数より小さければそのまま、どちらも0以上のi32なら整数で計算する
     begin(mut c, 2)
+    c.get_(0)
+    c.f64(0.0)
+    c.b(0x66)
+    c.get_(0)
+    c.get_(1)
+    c.b(0x63)
+    c.b(0x71)
+    if_(mut c)
+    c.get_(0)
+    c.b(0x0F)
+    end(mut c)
     let a = local(mut c, TI)
     let b = local(mut c, TI)
     c.get_(0)
@@ -1343,6 +1433,222 @@ fn helpers(mut c: C) {
     c.i32(1)
     c.b(0x0B)
     finish(mut c, "iiiif>i", 5)
+    texts(mut c)
+}
+
+/// 文字列の番地(下位32ビット)を積む
+fn at_text(mut c: C, k: u64) {
+    c.get_(k)
+    c.b(0xA7)
+}
+
+/// 積まれたi32が真ならxを返して終わる
+fn leave(mut c: C, x: i64) {
+    if_(mut c)
+    c.i32(x)
+    c.b(0x0F)
+    end(mut c)
+}
+
+/// 文字列をよく使う形だけその場で片付け、残りをrtへ回す3つの関数。
+/// 文字列の+4の下位8ビットは、数値としての読みの控えの状態: 0 まだ読んでいない 1 数値 2 数値でない 3 その数値の表示そのもの 4 数値だが表示とは違う。控えは+8
+fn texts(mut c: C) {
+    // num: 値を数値にする(NaNは0)
+    begin(mut c, 1)
+    let x = local(mut c, TD)
+    c.get_(0)
+    c.i64(TAG_STR - 1)
+    c.b(0x56)
+    if_(mut c)
+    at_text(mut c, 0)
+    c.mem(I32LD8, 4)
+    if_(mut c)
+    at_text(mut c, 0)
+    c.mem(F64LD, 8)
+    c.tee_(x)
+    c.f64(0.0)
+    c.get_(x)
+    c.get_(x)
+    c.b(0x61)
+    c.b(0x1B)
+    c.b(0x0F)
+    end(mut c)
+    end(mut c)
+    c.get_(0)
+    c.call_(RT_NUM)
+    finish(mut c, "I>f", 1)
+    // eq: 同じ値、空文字、数値でない文字列と数値
+    begin(mut c, 2)
+    let y = local(mut c, TD)
+    c.get_(0)
+    c.get_(1)
+    c.b(0x51)
+    c.get_(0)
+    c.i64(TAG_BOOL)
+    c.b(0x5A)
+    c.b(0x71)
+    leave(mut c, 1)
+    for k in 0..2u64 {
+        c.get_(k)
+        c.i64(TAG_STR - 1)
+        c.b(0x56)
+        if_(mut c)
+        at_text(mut c, k)
+        c.mem(I32LD, 0)
+        c.b(0x45)
+        if_(mut c)
+        // 空文字と等しいのは空文字だけ
+        c.get_(1 - k)
+        c.i64(TAG_STR - 1)
+        c.b(0x56)
+        if_(mut c)
+        at_text(mut c, 1 - k)
+        c.mem(I32LD, 0)
+        c.b(0x45)
+        c.b(0x0F)
+        end(mut c)
+        c.i32(0)
+        c.b(0x0F)
+        end(mut c)
+        at_text(mut c, k)
+        c.mem(I32LD8, 4)
+        c.i32(2)
+        c.b(0x46)
+        if_(mut c)
+        // 有限の数値の表示は必ず数値に読めるので、数値に読めない文字列とは等しくならない
+        c.get_(1 - k)
+        c.b(0xBF)
+        c.tee_(y)
+        c.get_(y)
+        c.b(0xA1)
+        c.f64(0.0)
+        c.b(0x61)
+        leave(mut c, 0)
+        end(mut c)
+        end(mut c)
+    }
+    // 真偽値と有限の数値は、数値どうしで比べる
+    for k in 0..2u64 {
+        c.get_(k)
+        c.i64(1)
+        c.b(0x88)
+        c.i64(TAG_BOOL >> 1)
+        c.b(0x51)
+        c.get_(1 - k)
+        c.b(0xBF)
+        c.tee_(y)
+        c.get_(y)
+        c.b(0xA1)
+        c.f64(0.0)
+        c.b(0x61)
+        c.b(0x71)
+        if_(mut c)
+        c.get_(k)
+        c.i64(1)
+        c.b(0x83)
+        c.b(0xB9)
+        c.get_(y)
+        c.b(0x61)
+        c.b(0x0F)
+        end(mut c)
+    }
+    c.get_(0)
+    c.get_(1)
+    c.call_(RT_EQ)
+    finish(mut c, "II>i", 2)
+    // canon: 数値の表示そのものの文字列なら数値にする
+    begin(mut c, 1)
+    let s = local(mut c, TI)
+    c.get_(0)
+    c.i64(TAG_STR - 1)
+    c.b(0x56)
+    if_(mut c)
+    at_text(mut c, 0)
+    c.mem(I32LD8, 4)
+    c.tee_(s)
+    c.i32(3)
+    c.b(0x46)
+    if_(mut c)
+    at_text(mut c, 0)
+    c.mem(I64LD, 8)
+    c.b(0x0F)
+    end(mut c)
+    c.get_(s)
+    c.i32(1)
+    c.b(0x4B)
+    if_(mut c)
+    c.get_(0)
+    c.b(0x0F)
+    end(mut c)
+    c.get_(0)
+    c.call_(RT_CANON)
+    c.b(0x0F)
+    end(mut c)
+    c.get_(0)
+    finish(mut c, "I>I", 1)
+    // digit: vのi文字目を数値にする
+    begin(mut c, 2)
+    let p = local(mut c, TI)
+    let d = local(mut c, TI)
+    c.get_(1)
+    c.i64(TAG_STR - 1)
+    c.b(0x56)
+    if_(mut c)
+    c.get_(0)
+    c.f64(1.0)
+    c.b(0x66)
+    c.get_(0)
+    at_text(mut c, 1)
+    c.tee_(p)
+    c.mem(I32LD, 0)
+    c.b(0xB8)
+    c.f64(1.0)
+    c.b(0xA0)
+    c.b(0x63)
+    c.b(0x71)
+    if_(mut c)
+    // +4の0x100は、中身が+16の指す共用の場所にある印
+    c.get_(p)
+    c.mem(I32LD, 16)
+    c.get_(p)
+    c.i32(16)
+    c.b(0x6A)
+    c.get_(p)
+    c.mem(I32LD, 4)
+    c.i32(256)
+    c.b(0x71)
+    c.b(0x1B)
+    c.get_(0)
+    c.b(0xFC)
+    c.b(2)
+    c.i32(1)
+    c.b(0x74)
+    c.b(0x6A)
+    c.i32(2)
+    c.b(0x6B)
+    c.tee_(p)
+    c.mem(I32LD8, 0)
+    c.i32(48)
+    c.b(0x6B)
+    c.tee_(d)
+    c.i32(10)
+    c.b(0x49)
+    c.get_(p)
+    c.mem(I32LD8, 1)
+    c.b(0x45)
+    c.b(0x71)
+    if_(mut c)
+    c.get_(d)
+    c.b(0xB8)
+    c.b(0x0F)
+    end(mut c)
+    end(mut c)
+    end(mut c)
+    c.get_(0)
+    c.get_(1)
+    c.call_(RT_LETTER_32)
+    c.call_(FNUM)
+    finish(mut c, "fI>f", 2)
 }
 
 pub fn emit(mut c: C) -> Vec<u8> {
