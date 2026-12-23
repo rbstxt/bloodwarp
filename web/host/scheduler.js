@@ -61,6 +61,7 @@ export class Scheduler {
         this.runtime = runtime;
         this.timer = new StepTimer(runtime);
         this.activeThread = null;
+        this.idle = 0; // threads of this pass that are only waiting
     }
 
     static get WARP_TIME () { return 500; }
@@ -220,6 +221,8 @@ export class Scheduler {
         let result = 0;
         try {
             result = this.runtime.projectExports.run(thread.func | 0, thread.target.ptr | 0, thread.framePtr | 0) | 0;
+            // 3: it stopped where it had stopped before, and changed nothing on the way there.
+            if (result === 3) this.idle++;
         } catch (error) {
             this.runtime.errors.push(`${thread.target.name}: ${error && error.stack || error}`);
             result = 0;
@@ -254,7 +257,7 @@ export class Scheduler {
                numActiveThreads > 0 &&
                this.timer.timeElapsed() < WORK_TIME &&
                (runtime.turboMode || !runtime.redrawRequested)) {
-            numActiveThreads = 0;
+            numActiveThreads = this.idle = 0;
             let stoppedThread = false;
             const threads = runtime.threads;
             for (let i = 0; i < threads.length; i++) {
@@ -291,6 +294,10 @@ export class Scheduler {
                     }
                 }
                 runtime.threads.length = nextActiveThread;
+            } else if (numActiveThreads === this.idle) {
+                // Neither the time, the input nor any variable is different in the next pass, so it would
+                // go the same way. scratch-vm repeats it until the time for this frame has run out.
+                break;
             }
         }
 

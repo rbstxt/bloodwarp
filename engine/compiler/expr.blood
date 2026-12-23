@@ -281,7 +281,10 @@ fn exact(mut c: C, i: u64) {
             val(mut c, n.a)
             c.call_(RT_LENGTH)
         }
-        .Random => random(mut c, n),
+        .Random => {
+            noise(mut c)
+            random(mut c, n)
+        }
         .X => precise(mut c, 0),
         .Y => precise(mut c, 8),
         .Dir => self_f(mut c, 16),
@@ -307,9 +310,16 @@ fn exact(mut c: C, i: u64) {
         .Timer => io_f(mut c, 24),
         .MouseX => io_f(mut c, 0),
         .MouseY => io_f(mut c, 8),
-        .Days => c.call_(H_DAYS),
-        .Loud => c.call_(H_LOUDNESS),
+        .Days => {
+            noise(mut c)
+            c.call_(H_DAYS)
+        }
+        .Loud => {
+            noise(mut c)
+            c.call_(H_LOUDNESS)
+        }
         .Current => {
+            noise(mut c)
             c.i32(n.a.to_i64())
             c.call_(H_CURRENT)
         }
@@ -697,6 +707,7 @@ pub fn val(mut c: C, i: u64) {
         }
         .Call => {
             let p = c.args[n.a]
+            noise(mut c)
             if c.ps[p].y {
                 c.unsup.push(c.ps[p].code)
                 c.f64(0.0)

@@ -48,6 +48,39 @@ fn pause(mut c: C, l: u64) {
     c.b(0x0F)
 }
 
+/// pauseと同じ。ただし前と同じ場所での中断で、その間に何も変えていなければ3を返す。
+/// 全スレッドが3なら、このフレームで何周しても同じことの繰り返しになる
+fn idle(mut c: C, l: u64) {
+    if c.warp {
+        pause(mut c, l)
+        return
+    }
+    c.i32(1)
+    c.i32(3)
+    c.get_(c.noisy)
+    c.get_(1)
+    c.mem(I32LD, 0)
+    c.i32(l.to_i64())
+    c.b(0x47)
+    c.b(0x72)
+    c.b(0x1B)
+    c.get_(1)
+    c.i32(l.to_i64())
+    c.mem(I32ST, 0)
+    c.b(0x0F)
+}
+
+/// 中断するまでに何かを変えた(または、次は違う答えになりうる値を読んだ)という印
+pub fn noise(mut c: C) {
+    if c.sm && !c.warp {
+        c.i32(1)
+        c.set_(c.noisy)
+    }
+}
+
+/// 同じ場所で待ち続ける文か。変えるものがあれば中で印を付ける
+fn waits(o: Sp) -> bool { o is .Set | .If | .Forever | .Until | .While | .WaitUntil | .StopThis }
+
 fn slot(mut c: C) -> u64 {
     c.slots += 1
     8 + c.slots * 8
@@ -65,7 +98,7 @@ fn load_slot(mut c: C, s: u64, op: u8) {
 }
 
 /// ワープ中なら「詰まったときだけ」、そうでなければ必ず中断し、lから続ける
-fn spin(mut c: C, l: u64) {
+fn spin(mut c: C, l: u64, still: bool) {
     if c.warp {
         c.call_(FSTUCK)
         if_(mut c)
@@ -73,12 +106,12 @@ fn spin(mut c: C, l: u64) {
         end(mut c)
         goto(mut c, l)
     } else {
-        pause(mut c, l)
+        if still { idle(mut c, l) } else { pause(mut c, l) }
     }
 }
 
 /// ループの終わりの中断(TurboWarpのyieldLoop)
-fn loop_end(mut c: C, l: u64, force: bool) { if !c.warp || force { spin(mut c, l) } else { goto(mut c, l) } }
+fn loop_end(mut c: C, l: u64, force: bool, still: bool) { if !c.warp || force { spin(mut c, l, still) } else { goto(mut c, l) } }
 
 fn retire(mut c: C) {
     c.b(0x08)
@@ -104,6 +137,7 @@ pub fn list_of(mut c: C, head: u64) {
     while i != 0 {
         let e = batch_end(c, i)
         if e != i {
+            noise(mut c)
             batch(mut c, i, e)
             release(mut c)
             i = e
@@ -361,6 +395,7 @@ fn axis(mut c: C, off: u64, x: u64, add: u64) {
 fn one_stmt(mut c: C, i: u64) {
     let s = c.ss[i]
     if !quiet(s.op) { flush(mut c) }
+    if !waits(s.op) { noise(mut c) }
     match s.op {
         .Set => {
             let off = if c.sm { vaddr(mut c, s.a) } else { 0 }
@@ -371,6 +406,19 @@ fn one_stmt(mut c: C, i: u64) {
                 c.b(0xBF)
             }
             if c.sm {
+                if !c.warp {
+                    let t = local(mut c, TD)
+                    c.tee_(t)
+                    c.b(0xBD)
+                    let o2 = vaddr(mut c, s.a)
+                    c.mem(I64LD, o2)
+                    c.b(0x52)
+                    c.get_(c.noisy)
+                    c.b(0x72)
+                    c.set_(c.noisy)
+                    c.get_(t)
+                    free(mut c, TD, t)
+                }
                 note(mut c, s.a)
                 c.mem(F64ST, off)
             } else {
@@ -434,7 +482,7 @@ fn one_stmt(mut c: C, i: u64) {
             load_slot(mut c, d, F64LD)
             c.b(0x63)
             if_(mut c)
-            spin(mut c, l)
+            spin(mut c, l, true)
             end(mut c)
         }
         .WaitUntil => {
@@ -443,7 +491,7 @@ fn one_stmt(mut c: C, i: u64) {
             cond(mut c, s.a)
             c.b(0x45)
             if_(mut c)
-            spin(mut c, l)
+            spin(mut c, l, true)
             end(mut c)
         }
         .StopAll => {
@@ -752,7 +800,7 @@ fn repeat(mut c: C, s: S) {
     c.mem(I64ST, k)
     free(mut c, TL, n)
     in_loop(mut c, s.b, top)
-    loop_end(mut c, top, false)
+    loop_end(mut c, top, false, false)
     place(mut c, done)
 }
 
@@ -796,7 +844,7 @@ fn while_(mut c: C, s: S) {
         release(mut c)
     }
     in_loop(mut c, s.b, top)
-    loop_end(mut c, top, s.c == 1)
+    loop_end(mut c, top, s.c == 1, true)
     place(mut c, done)
 }
 
@@ -870,7 +918,7 @@ fn each(mut c: C, s: S) {
     c.mem(F64ST, off)
     free(mut c, TD, n)
     in_loop(mut c, s.c, top)
-    loop_end(mut c, top, false)
+    loop_end(mut c, top, false, false)
     place(mut c, done)
 }
 
@@ -921,7 +969,7 @@ fn glide(mut c: C, s: S) {
     if_(mut c)
     goto(mut c, done)
     end(mut c)
-    spin(mut c, l)
+    spin(mut c, l, false)
     place(mut c, l)
     let e = local(mut c, TD)
     now(mut c, 88)
@@ -939,7 +987,7 @@ fn glide(mut c: C, s: S) {
     lerp(mut c, sx, ex, e)
     lerp(mut c, sy, ey, e)
     c.call_(RT_GOTO)
-    spin(mut c, l)
+    spin(mut c, l, false)
     end(mut c)
     free(mut c, TD, e)
     place(mut c, done)
@@ -1000,12 +1048,26 @@ fn call_stmt(mut c: C, s: S) {
     c.i32(1)
     c.mem(I32ST, 8)
     end(mut c)
+    // 子が同じ場所で待っているだけでも、ここへ来るまでに変えたものがあれば1にする
+    c.i32(1)
+    c.get_(r)
+    if c.warp { c.i32(1) } else { c.get_(c.noisy) }
+    c.get_(1)
+    c.mem(I32LD, 0)
+    c.i32(l.to_i64())
+    c.b(0x47)
+    c.b(0x72)
+    c.get_(r)
+    c.i32(3)
+    c.b(0x46)
+    c.b(0x71)
+    c.b(0x1B)
     c.get_(1)
     c.i32(l.to_i64())
     c.mem(I32ST, 0)
-    c.get_(r)
     c.b(0x0F)
     end(mut c)
+    noise(mut c)
     c.get_(f)
     c.mem(I32LD, 8)
     if_(mut c)
@@ -1042,6 +1104,8 @@ fn head(mut c: C, t: u64, warp: bool, y: bool, np: u64, args: u64) {
         c.lt.push(TI)
         c.st = np + c.lt.len() - 1
         c.sm = true
+        c.lt.push(TI)
+        c.noisy = np + c.lt.len() - 1
         c.slots = args
     }
 }

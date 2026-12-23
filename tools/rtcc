@@ -3,11 +3,17 @@
 # 保存と復元を行う。rtは生メモリだけで動き領域を使わないので、その前後処理は何もしない。
 # 1フレームに100万回呼ばれるため、素通しの呼び出しに置き換える。rtのコードが領域に触れて
 # いたら（＝前提が崩れたら）ビルドを失敗させる。
+# 生ポインタを作るたびの「0番地でないか」の検査も外す。読み書きのたびに分岐が付くうえ、
+# rtが0番地に触れるのは不具合の時だけで、検査があっても止まるだけになる。
 set -eu
 cc=${BWRT_CC:-clang}
 in=
 for a in "$@"; do case "$a" in *.ll) in=$a ;; esac; done
-if [ "${1:-}" = --version ]; then "$cc" --version; echo "bwrt thin exports 1"; exit; fi
+if [ "${1:-}" = --version ]; then "$cc" --version; echo "bwrt thin exports 2"; exit; fi
+if [ -n "$in" ] && grep -q '^define.*@blood$std.ffi.ffi_ptr_nonnull' "$in"; then
+  sed '/^define.*@blood$std\.ffi\.ffi_ptr_nonnull/,/^}/{/call void @__blood_trap_requires_violation_id/d;}' "$in" > "$in.bare"
+  mv "$in.bare" "$in"
+fi
 if [ -n "$in" ] && grep -q '^define.*"wasm-export-name"' "$in"; then
   awk '
     /^define/ { name = $0; wrap = /"wasm-export-name"="rt_/; if (wrap) { print; print "entry:"; call = ""; ret = ""; next } }

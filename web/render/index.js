@@ -462,7 +462,7 @@ class Renderer {
         this.penSilhouette = new Silhouette();
         this.penPixels = new Uint8ClampedArray(this.penWidth * this.penHeight * 4);
         this.penSilDirty = this.penEmpty = true;
-        this._lastPenLength = -1;
+        this.penLost = true; // whatever was drawn before
     }
 
     _copyOldPenTexture (oldTexture) {
@@ -967,7 +967,7 @@ class Renderer {
             this._prepareCostumeState(state, costume, q, q);
             if (!state.variant) {
                 // Its image is still decoding: the same commands may give another picture.
-                if (costume.imageLoaded === false) this._lastPenLength = -1;
+                if (costume.imageLoaded === false) this.penLost = true;
                 continue;
             }
             const bounds = state.bounds;
@@ -1039,27 +1039,12 @@ class Renderer {
     // Whether the waiting pen commands leave the pen layer other than it is. Projects that wipe and
     // draw a whole scene each frame often draw the same one again.
     _penChanges (v, ci) {
-        const {u32} = v, runs = u32[ci + 7];
-        if (!v.i32[ci + 9]) {
-            if (runs) this._lastPenLength = -1;
-            return runs !== 0;
-        }
-        if (!runs) {
-            this._lastPenLength = -1;
-            return !this.penEmpty;
-        }
-        const parts = [[u32[ci] >> 2, u32[ci + 1] * 10], [u32[ci + 3] >> 2, u32[ci + 4] * 16], [u32[ci + 6] >> 2, runs * 3]];
-        const total = parts[0][1] + parts[1][1] + parts[2][1];
-        let last = this._lastPen, same = this._lastPenLength === total;
-        if (!last || last.length < total) last = this._lastPen = new Uint32Array(total + (total >> 2));
-        let at = 0;
-        for (const [from, length] of parts) {
-            for (let i = 0; same && i < length; i++) same = last[at + i] === u32[from + i];
-            if (!same) last.set(u32.subarray(from, from + length), at);
-            at += length;
-        }
-        this._lastPenLength = total;
-        return !same;
+        const runs = v.u32[ci + 7];
+        if (!v.i32[ci + 9]) return runs !== 0;
+        if (!runs) return !this.penEmpty;
+        const lost = this.penLost;
+        this.penLost = false;
+        return lost || !this.rt || !this.rt.rt_pen_repeats();
     }
 
     // Whether every target looks as it did in the frame before. Scripts often set things to what they
