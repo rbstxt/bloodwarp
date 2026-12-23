@@ -177,15 +177,25 @@ export class Player {
     }
 
     setInterpolation (on) {
+        // Turned off halfway, the last step still has to be drawn.
+        if (this.interpolator && !on && !this.interpolator.arrived) this.runtime.undrawn = true;
         this.interpolator = on && +this.runtime.config.framerate !== 0 ? new Interpolator(this.runtime) : null;
         this.runtime.deferDraw = !!this.interpolator;
         cancelAnimationFrame(this.drawId);
-        const draw = () => {
+        const draw = shownAt => {
             if (!this.interpolator) return;
             this.drawId = requestAnimationFrame(draw);
-            this.interpolator.draw(Math.min(1, (realNow() - this.stepTime) * this.runtime.config.framerate / 1000));
+            // The time of the screen's own beat: the time of this call wavers, and the movement would too.
+            const time = (shownAt - this.stepTime) * this.runtime.config.framerate / 1000, a = realNow();
+            if (this.interpolator.draw(Math.max(0, Math.min(1, time)))) this.cpuTotal += realNow() - a;
         };
         if (this.interpolator) this.drawId = requestAnimationFrame(draw);
+        else if (this.runtime.undrawn) {
+            // The picture may still show sprites on their way.
+            this.runtime.undrawn = false;
+            this.renderer.stale = true;
+            this.runtime.drawFrame();
+        }
     }
 
     startLoop () {
@@ -219,12 +229,15 @@ export class Player {
     stepFrame () {
         if (!this.runtime) return 0;
         // Wait for the GPU instead of running ahead of it, so what is shown stays current.
-        if (this.runtime.held || (this.renderer.isBehind && this.renderer.isBehind())) return 0;
+        // With interpolation most steps are not drawn, so only a GPU that is late for the pictures counts.
+        const {interpolator} = this;
+        if (this.runtime.held || ((!interpolator || interpolator.behind) && this.renderer.isBehind && this.renderer.isBehind())) return 0;
         const a = realNow();
-        if (this.interpolator) this.interpolator.remember();
+        if (interpolator) interpolator.remember();
         this.stepTime = a;
         this.runtime.step();
-        if (this.renderer.submit) this.renderer.submit();
+        if (interpolator) interpolator.compare();
+        else if (this.renderer.submit) this.renderer.submit();
         const cpu = realNow() - a;
         this.lastCpu = cpu;
         this.cpuTotal += cpu;
@@ -496,6 +509,28 @@ function installReferenceAPI (player) {
                 await null;
             }
             return {cpu, total, threads: player.runtime.threads.length};
+        },
+        // One step with interpolation, and pictures at the given moments of it.
+        async between (times, {shots = false} = {}) {
+            const {runtime} = player, it = player.interpolator ||= new Interpolator(runtime);
+            runtime.deferDraw = true;
+            if (this.t) this.t = Math.floor(this.t / 1000 * 29.7 + 1.0001) * 1000 / 29.7;
+            const start = realNow();
+            it.remember();
+            runtime.step();
+            it.compare();
+            const step = realNow() - start, out = [], draws = [];
+            for (const time of times) {
+                // As between two beats of a screen: the GPU has time to finish and to say so.
+                await new Promise(done => setTimeout(done, 0));
+                if (shots) runtime.renderer.stale = true; // or there is nothing to photograph
+                const a = realNow();
+                it.draw(time);
+                draws.push(realNow() - a);
+                if (shots) out.push(runtime.renderer.screenshot());
+                else if (runtime.renderer.finish) runtime.renderer.finish();
+            }
+            return {step, draws, shots: out};
         },
         key (key, isDown) { player.runtime.input.key(key, isDown); },
         mouse (x, y, isDown) { player.runtime.input.mouseCanvas(x, y, isDown, 480, 360); },

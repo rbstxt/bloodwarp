@@ -464,8 +464,10 @@ export class HostRuntime {
         }
         this.pictureChanged = false;
         // With interpolation the picture is drawn between steps; only the pen has to keep up here.
-        if (this.deferDraw) this.renderer.flushPen(this.memory, this.cmdPtr);
-        else if (this.renderer.drawFrame) this.renderer.drawFrame(this.memory, this.cmdPtr, targets);
+        if (this.deferDraw) {
+            this.renderer.flushPen(this.memory, this.cmdPtr);
+            this.undrawn = true;
+        } else if (this.renderer.drawFrame) this.renderer.drawFrame(this.memory, this.cmdPtr, targets);
         if (this.rt.rt_cmd_reset) this.rt.rt_cmd_reset();
         this.clearTargetDirty();
     }

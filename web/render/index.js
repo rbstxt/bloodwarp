@@ -183,6 +183,8 @@ const TEXTURE_SLOTS = 16;
 // rotation style, costume base and count.
 const SEEN = [0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 27, 47, 48];
 const SEEN_WORDS = SEEN.length;
+// Draws that begin at this picture or later share one description of the instance buffer.
+const SHARED_PLACE = 256;
 const WHOLE = [0, 0, 1, 1];
 const MOVING_EFFECTS = 6; // fisheye, whirl
 const SCATTERING_EFFECTS = 24; // pixelate, mosaic: any part can show anywhere
@@ -254,7 +256,7 @@ class Renderer {
         this.batchFilters = [];
         this.segments = []; // draws waiting for _flushInstances
         this.segmentStart = 0;
-        this.pointedAt = 0;
+        this.pointedAt = -1;
         this.solidCount = 0;
         this.batchArea = 0;
         this.boundTextures = [];
@@ -312,17 +314,12 @@ class Renderer {
         gl.enableVertexAttribArray(1);
         gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
 
-        this.instanceVAO = gl.createVertexArray();
-        gl.bindVertexArray(this.instanceVAO);
-        gl.enableVertexAttribArray(0);
-        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
-        gl.enableVertexAttribArray(1);
-        gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
         this.instanceData = new Float32Array(INSTANCE_CAPACITY * INSTANCE_STRIDE);
         this.instanceBuffer = gl.createBuffer();
         gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
         gl.bufferData(gl.ARRAY_BUFFER, this.instanceData.byteLength, gl.DYNAMIC_DRAW);
-        this._pointInstances(0);
+        // By the first picture of a draw; see _instancesFrom.
+        this.instanceVAOs = [];
         gl.bindVertexArray(null);
 
         this.solidProgram = createProgram(gl, SOLID_VERT, SOLID_FRAG, {a_texCoord: 1, a_modelA: 2, a_modelB: 3, a_place: 4, a_part: 5});
@@ -423,6 +420,26 @@ class Renderer {
         if (this._glActiveTexture !== unit) {
             this.gl.activeTexture(this.gl.TEXTURE0 + unit);
             this._glActiveTexture = unit;
+        }
+    }
+
+    // Describing where a draw's first picture lies takes 30 calls, more than all the rest of a small draw.
+    // Scenes break at the same few places picture after picture, so each place is described once.
+    _instancesFrom (first) {
+        const at = Math.min(first, SHARED_PLACE), {gl} = this;
+        let vao = this.instanceVAOs[at];
+        const fresh = !vao;
+        if (fresh) vao = this.instanceVAOs[at] = gl.createVertexArray();
+        this._bindVertexArray(vao);
+        if (fresh) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuffer);
+            gl.enableVertexAttribArray(1);
+            gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
+        }
+        if (at === SHARED_PLACE ? this.pointedAt !== first : fresh) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
+            this._pointInstances(first);
+            if (at === SHARED_PLACE) this.pointedAt = first;
         }
     }
 
@@ -755,6 +772,32 @@ class Renderer {
         return out;
     }
 
+    // Whether what was worked out for this place in the order last time still holds, once moved. Most
+    // sprites of most pictures stand still or only move.
+    _stillReady (v, ptr, state, fbScaleX, fbScaleY) {
+        const f = v.f64, n = v.i32, fi = ptr >> 3, ii = ptr >> 2, e = state.rawEffects, {costume, variant} = state;
+        if (!variant || state.direction !== f[fi + 2] || state.size !== f[fi + 3] || state.rotationStyle !== n[ii + 27] ||
+            costume !== this.costumes.costumes[n[ii + 47] + n[ii + 24]] || state.globalCostume !== n[ii + 47] + n[ii + 24] ||
+            state.stageHQ !== this.hq || state.fbScaleX !== fbScaleX || state.fbScaleY !== fbScaleY ||
+            costume.variants.get(variant.level) !== variant) return false;
+        variant.holder.lastUse = this.costumes.time;
+        state.visible = !!n[ii + 25];
+        state.isStage = !!n[ii + 31];
+        const x = f[fi], y = f[fi + 1];
+        if (state.x !== x || state.y !== y) {
+            state.x = x; state.y = y;
+            moveDrawableAffine(state.affine, x, y, this.hq);
+            aabbFromAffine(state.affine, state.bounds);
+        }
+        let same = true;
+        for (let k = 0; k < 7; k++) if (e[k] !== f[fi + 5 + k]) { e[k] = f[fi + 5 + k]; same = false; }
+        if (!same) {
+            state.mask = convertEffects(e, state.fx);
+            state.nearest = this.costumes.useNearest(costume, state.drawableScaleX, state.drawableScaleY, state.renderDirection, state.mask);
+        }
+        return true;
+    }
+
     _newTargetState () {
         return {rawEffects: new Float64Array(7), fx: new Float64Array(7), affine: new Affine(), bounds: new Bounds()};
     }
@@ -768,6 +811,9 @@ class Renderer {
             sx = (state.direction < 0 ? -1 : 1) * state.size;
         }
         state.costume = costume;
+        state.stageHQ = this.hq;
+        state.fbScaleX = fbScaleX;
+        state.fbScaleY = fbScaleY;
         state.renderDirection = direction;
         state.scaleX = sx;
         state.scaleY = sy;
@@ -972,7 +1018,6 @@ class Renderer {
             gl.depthMask(false);
             this.drawStats.drawCalls++;
         }
-        this._bindVertexArray(this.instanceVAO);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
         // Only what this draw uses: a buffer of full size costs megabytes on every call.
         gl.bufferData(gl.ARRAY_BUFFER, this.instanceData, gl.STREAM_DRAW, 0, count * INSTANCE_STRIDE);
@@ -1009,10 +1054,7 @@ class Renderer {
             this.boundTextures[i] = texture;
         }
         this._activeTexture(0);
-        if (this.pointedAt !== first) {
-            this._pointInstances(first);
-            this.pointedAt = first;
-        }
+        this._instancesFrom(first);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
         this.drawStats.drawCalls++;
     }
@@ -1183,15 +1225,17 @@ class Renderer {
         for (let i = 0; i < targetPtrs.length; i++) {
             const ptr = targetPtrs[i];
             const state = states[i] || (states[i] = this._newTargetState());
-            this._targetState(v, ptr, state);
+            const ready = this._stillReady(v, ptr, state, fbScaleX, fbScaleY);
+            if (!ready) this._targetState(v, ptr, state);
             if (!state.isStage && !penShown) {
                 penShown = true;
                 if (!this.penEmpty) this._drawPenLayer(fbScaleX, fbScaleY);
             }
             const costume = this.costumes.costumes[state.globalCostume];
+            if (!ready) state.variant = null;
             if (!costume) continue;
             if (!state.visible && !state.isStage) continue;
-            this._prepareCostumeState(state, costume, fbScaleX, fbScaleY);
+            if (!ready) this._prepareCostumeState(state, costume, fbScaleX, fbScaleY);
             if (!state.variant) {
                 // Its image is still decoding: look again next frame.
                 if (costume.imageLoaded === false) this.stale = true;
@@ -1593,7 +1637,7 @@ class Renderer {
         gl.deleteBuffer(this.linePositionBuffer);
         gl.deleteBuffer(this.lineDataBuffer);
         gl.deleteVertexArray(this.spriteVAO);
-        gl.deleteVertexArray(this.instanceVAO);
+        for (const vao of this.instanceVAOs) if (vao) gl.deleteVertexArray(vao);
         gl.deleteVertexArray(this.lineVAO);
     }
 }

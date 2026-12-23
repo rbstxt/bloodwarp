@@ -1,3 +1,4 @@
+import Interpolator from '../../web/host/interpolate.js';
 import {clearHoles} from '../../web/render/cover.js';
 import assert from 'node:assert/strict';
 import {makeRuntime} from './fakes.js';
@@ -248,5 +249,46 @@ for (const [w, h] of [[256, 19], [19, 256], [256, 256], [16, 16]]) {
     }
 }
 console.log('ok - holes in costumes');
+
+// Interpolation: pictures on the way, nothing left behind in the project's numbers, no work at rest.
+{
+    const buffer = new ArrayBuffer(4096), f64 = new Float64Array(buffer), i32 = new Int32Array(buffer);
+    const at = offset => (512 + offset) >> 3, seen = [];
+    const target = {ptr: 512, isStage: false, approximateBounds: () => ({left: 0, right: 10, bottom: 0, top: 10})};
+    const set = (x, y, direction, size, ghost) => [x, y, direction, size].forEach((v, i) => { f64[at(0) + i] = v; }) || (f64[at(40) + 6] = ghost);
+    const get = () => [...f64.subarray(at(0), at(0) + 4), f64[at(40) + 6]];
+    const renderer = {stale: false, penChanged: false, hq: true, late: false, isBehind () { return this.late; }, drawFrame () { seen.push(get()); }};
+    const runtime = {values: {f64, i32, refresh () {}}, targets: [target], renderer, targetPointersBackToFront: () => [512]};
+    const it = new Interpolator(runtime), step = (...to) => { it.remember(); set(...to); it.compare(); };
+    i32[(512 + 100) >> 2] = 1;
+    set(0, 0, 90, 100, 0);
+    step(10, 20, 90, 150, 20);
+    assert.equal(it.draw(0.5), true);
+    assert.deepEqual(seen.pop(), [5, 10, 90, 125, 10]);
+    assert.deepEqual(get(), [10, 20, 90, 150, 20]);
+    assert.equal(it.draw(1), true);
+    assert.deepEqual(seen.pop(), [10, 20, 90, 150, 20]);
+    assert.equal(it.draw(1), false, 'arrived');
+    step(10, 20, 90, 150, 20);
+    assert.equal(it.draw(0.5), false, 'at rest');
+    step(200, 20, 90, 150, 20);
+    assert.equal(it.draw(0.5), false, 'a jump is drawn by the step that asks for it');
+    step(204, 20, 90, 150, 20);
+    it.draw(0.5);
+    seen.length = 0;
+    step(204, 20, 90, 150, 20);
+    assert.equal(it.draw(0.1), true, 'the end of a movement that was cut short');
+    assert.deepEqual(seen.pop(), [204, 20, 90, 150, 20]);
+    step(208, 20, 90, 150, 20);
+    f64[at(0)] = -50;
+    it.draw(0.5);
+    assert.equal(f64[at(0)], -50, 'moved by somebody else between steps');
+    step(-46, 20, 90, 150, 20);
+    renderer.late = true;
+    assert.equal(it.draw(0.5), false, 'the GPU is late');
+    renderer.late = false;
+    assert.equal(it.draw(1), true);
+    console.log('ok - interpolation');
+}
 
 console.log('scheduler comparison tests passed');

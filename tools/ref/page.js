@@ -29,6 +29,19 @@ window.ref = {
     for (let i = 0; i < n; i++) { if (this.t) this.t = Math.floor(this.t / 1000 * 29.7 + 1.0001) * 1000 / 29.7; if (this.sounds.length) await this.endSounds(); const a = realNow(); rt._step(); const b = realNow(); cpu.push(b - a); if (gpu) { gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); total.push(realNow() - a); } if (b - start > budget) break; await null; }
     return { cpu, total, threads: rt.threads.length };
   },
+  async between (times, { shots = false } = {}) {
+    const rt = this.vm.runtime, gl = this.render.gl, px = new Uint8Array(4), out = [];
+    // The frame loop is not running here; only its answers are needed.
+    if (!rt.interpolationEnabled) { rt.interpolationEnabled = true; rt.frameLoop._interpolationAnimation = { cancel () {} }; }
+    if (this.t) this.t = Math.floor(this.t / 1000 * 29.7 + 1.0001) * 1000 / 29.7;
+    if (this.sounds.length) await this.endSounds(); const start = realNow(); rt._step(); const step = realNow() - start;
+    const draws = []; for (const time of times) { await new Promise(done => setTimeout(done, 0));
+      rt._lastStepTime = Date.now() - time * rt.currentStepTime;
+      if (shots) this.render.dirty = true; const a = realNow(); rt._renderInterpolatedPositions(); draws.push(realNow() - a);
+      if (shots) out.push(this.render.canvas.toDataURL('image/png')); else gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    }
+    return { step, draws, shots: out };
+  },
   async endSounds () {
     const over = this.sounds.filter(s => s.end <= this.t); if (!over.length) return;
     this.sounds = this.sounds.filter(s => s.end > this.t);
