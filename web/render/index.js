@@ -208,7 +208,6 @@ class Renderer {
         this.canvas = canvas;
         const gl = canvas.getContext('webgl2', {
             alpha: true,
-            stencil: true,
             depth: true,
             antialias: false,
             powerPreference: 'default'
@@ -580,11 +579,11 @@ class Renderer {
             gl.viewport(0, 0, this.penWidth, this.penHeight);
             gl.clearColor(0, 0, 0, 0);
             gl.clear(gl.COLOR_BUFFER_BIT);
-            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
             this.penSilDirty = true;
+        } else {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFramebuffer);
+            gl.viewport(0, 0, this.penWidth, this.penHeight);
         }
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFramebuffer);
-        gl.viewport(0, 0, this.penWidth, this.penHeight);
         let hasLines = false;
         for (let r = 0; r < runCount; r++) {
             const ri = (runsPtr + r * 12) >> 2;
@@ -603,6 +602,8 @@ class Renderer {
             if (kind === 0) this._drawLines(first, count);
             else this._drawStamps(v, stampsPtr, first, count);
         }
+        // Depth is only of use within one run of stamps: spare the GPU keeping it.
+        gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.DEPTH_ATTACHMENT]);
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     }
 
@@ -789,16 +790,19 @@ class Renderer {
             cover.whirl = whirl;
             cover.moved = moving ? moveBox(cover.box, fisheye, whirl !== 0) : cover.box;
             cover.grid = cover.gridSolid = null;
+            cover.same = 0;
         }
+        cover.same++;
         // Many pieces are worth it only for something large.
         const large = state.bounds.width * state.bounds.height > this.stageWidth * this.stageHeight / 4;
-        if (whirl !== 0 || !large) return cover.moved;
+        // Nor for an effect that changes with every picture.
+        if (whirl !== 0 || !large || cover.same < 4) return cover.moved;
         return cover.grid ||= gridCover(cover, cover.moved, fisheye);
     }
 
     _solidParts (state, costume) {
         const {cover} = costume;
-        if (cover.fisheye !== state.fx[1] || cover.whirl !== state.fx[2]) return [];
+        if (cover.fisheye !== state.fx[1] || cover.whirl !== state.fx[2] || cover.same < 12) return [];
         return cover.gridSolid ||= gridSolid(cover, cover.moved, cover.fisheye);
     }
 

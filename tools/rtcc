@@ -1,0 +1,27 @@
+#!/bin/sh
+# ランタイム(engine/rt)専用のBLOOD_CC。Bloodの @export 関数は、呼ばれるたびに領域(arena)の
+# 保存と復元を行う。rtは生メモリだけで動き領域を使わないので、その前後処理は何もしない。
+# 1フレームに100万回呼ばれるため、素通しの呼び出しに置き換える。rtのコードが領域に触れて
+# いたら（＝前提が崩れたら）ビルドを失敗させる。
+set -eu
+cc=${BWRT_CC:-clang}
+in=
+for a in "$@"; do case "$a" in *.ll) in=$a ;; esac; done
+if [ "${1:-}" = --version ]; then "$cc" --version; echo "bwrt thin exports 1"; exit; fi
+if [ -n "$in" ] && grep -q '^define.*"wasm-export-name"' "$in"; then
+  awk '
+    /^define/ { name = $0; wrap = /"wasm-export-name"="rt_/; if (wrap) { print; print "entry:"; call = ""; ret = ""; next } }
+    wrap && /^  (%r = )?call fastcc .*@blood\$bwrt/ { if (call != "") { bad = "two calls: " name; exit } call = $0; next }
+    wrap && /^  ret / { ret = $0; next }
+    wrap && /^}/ { if (call == "" || ret == "") { bad = "unknown shape: " name; exit } print call; print ret; print; wrap = 0; next }
+    wrap { next }
+    /^}/ { name = "" }
+    name ~ /@blood\$bwrt/ && /@__blood_arena_(base|wm|drops|alloc)/ { bad = "arena used: " name; exit }
+    { print }
+    END { if (bad != "") { print "rtcc: " bad > "/dev/stderr"; exit 1 } }
+  ' "$in" > "$in.thin"
+  mv "$in.thin" "$in"
+elif [ -n "$in" ] && awk '/^define/ { n = $0 } n ~ /@blood\$bwrt/ && /@__blood_arena_(base|wm|drops|alloc)/ { f = 1; exit } END { exit !f }' "$in"; then
+  echo "rtcc: arena used in $in" >&2; exit 1
+fi
+exec "$cc" "$@"

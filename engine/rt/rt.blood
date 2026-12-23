@@ -42,6 +42,8 @@ pub const C_PAGES: u64 = 84
 pub const C_ONES: u64 = 88
 pub const C_COLORS: u64 = 92
 pub const C_SPELLED: u64 = 120
+pub const C_JOINS: u64 = 124
+pub const C_NAMED: u64 = 128
 pub const C_ALLOCATED: u64 = 96
 pub const C_THRESHOLD: u64 = 104
 pub const C_FIXED_LIMIT: u64 = 112
@@ -1130,6 +1132,24 @@ priv fn join_inner(a: u64, b: u64) -> u64 needs { std.Unsafe, Heap } {
     let total: u64 = alen.to_u64() + blen.to_u64()
     if blen == 0u32 { return av }
     if alen == 0u32 { return bv }
+    if total <= 16u64 {
+        // Short texts are joined over and over (digits, padding, file-name like
+        // keys). A string never moves or changes before the next collection, which
+        // empties this table, so the two addresses stand for the two texts.
+        let key: u64 = ap | (bp << 32u64)
+        let slot: u64 = rd32(ctrl(C_JOINS)).to_u64() + (((ap >> 4u64) ^ (bp >> 1u64) ^ (bp >> 9u64)) & 4095u64) * 16u64
+        if rd64(slot) == key { return rd64(slot + 8u64) }
+        let short: u32 = alloc_string(total.to_u32())
+        let to: u64 = str_data(short.to_u64())
+        copy_units(to, str_data(ap), alen.to_u64())
+        copy_units(to + alen.to_u64() * 2u64, str_data(bp), blen.to_u64())
+        let made: u64 = box_str_ptr(short)
+        if short != rd32(ctrl(C_EMPTY)) {
+            wr64(slot, key)
+            wr64(slot + 8u64, made)
+        }
+        return made
+    }
     if total > 0x3fff_ffffu64 { return empty_value() }
     // Appending to a long string: keep room behind it, and when it is still the
     // last thing written in its buffer just add the new text there. Older
@@ -2547,7 +2567,19 @@ priv fn is_whitespace_string_value(v: u64) -> bool needs { std.Unsafe, Heap } {
 }
 
 priv fn costume_name_index(t: u64, sv: u64) -> i32 needs { std.Unsafe, Heap } {
-    if !is_str(sv) { return -1 }
+    if !is_str(sv) || rd32(t + 192u64) == 0u32 { return -1 }
+    // Recently looked up names, by the address of the text and the first costume of
+    // the target; emptied by every collection and when a target gets its names.
+    let key: u64 = str_ptr(sv) | (rd32(t + 188u64).to_u64() << 32u64)
+    let slot: u64 = rd32(ctrl(C_NAMED)).to_u64() + ((key >> 4u64) ^ (key >> 13u64) ^ (key >> 32u64)) % 1024u64 * 16u64
+    if rd64(slot) == key { return rd32(slot + 8u64).to_i32() - 1 }
+    let found: i32 = costume_name_search(t, sv)
+    wr64(slot, key)
+    wr32(slot + 8u64, (found + 1).to_u32())
+    found
+}
+
+priv fn costume_name_search(t: u64, sv: u64) -> i32 needs { std.Unsafe, Heap } {
     let node: u64 = rd32(ctrl(C_COSTUMES)).to_u64()
     let base: u32 = rd32(t + 188u64)
     let count: u32 = rd32(t + 192u64)
@@ -2580,6 +2612,7 @@ pub fn rt_costume_names(base: u32, count: u32, names: u32) {
         wr32(n + 8u64, count)
         wr32(n + 12u64, names)
         wr32(ctrl(C_COSTUMES), node)
+        zero_bytes(rd32(ctrl(C_NAMED)).to_u64(), 16384u64)
     }
 }
 
@@ -2738,6 +2771,8 @@ priv fn gc_collect() needs { std.Unsafe, Heap } {
     let space: u32 = rd32(ctrl(C_STR_SPACE))
     let from: u8 = space.to_u8() + 1u8
     zero_bytes(rd32(ctrl(C_SPELLED)).to_u64(), 32768u64)
+    zero_bytes(rd32(ctrl(C_JOINS)).to_u64(), 65536u64)
+    zero_bytes(rd32(ctrl(C_NAMED)).to_u64(), 16384u64)
     let old: u32 = rd32(ctrl(C_CHUNKS))
     wr32(ctrl(C_STR_SPACE), 1u32 - space)
     wr32(ctrl(C_CHUNKS), 0u32)
@@ -2911,6 +2946,12 @@ pub fn rt_init() {
         let spelled: u64 = grab(32768u64, 16u32)
         zero_bytes(spelled, 32768u64)
         wr32(ctrl(C_SPELLED), spelled.to_u32())
+        let joins: u64 = grab(65536u64, 16u32)
+        zero_bytes(joins, 65536u64)
+        wr32(ctrl(C_JOINS), joins.to_u32())
+        let named: u64 = grab(16384u64, 16u32)
+        zero_bytes(named, 16384u64)
+        wr32(ctrl(C_NAMED), named.to_u32())
         let colors: u64 = grab(262144u64, 16u32)
         zero_bytes(colors, 262144u64)
         wr32(ctrl(C_COLORS), colors.to_u32())

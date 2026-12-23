@@ -265,7 +265,7 @@ fn exact(mut c: C, i: u64) {
             } else {
                 let s = str_value(mut c, n.a)
                 c.i64(s)
-                c.call_(RT_NUM)
+                to_num(mut c)
             }
         }
         .Len => {
@@ -320,9 +320,30 @@ fn exact(mut c: C, i: u64) {
         }
         _ => {
             val(mut c, i)
-            c.call_(RT_NUM)
+            to_num(mut c)
         }
     }
+}
+
+/// 積まれた値を数値にする(NaNは0)。文字列と真偽値はNaNの箱に入っているので、
+/// 自分自身と等しければ数値そのもの。呼び出しはそれ以外のときだけ
+fn to_num(mut c: C) {
+    let v = local(mut c, TL)
+    let d = local(mut c, TD)
+    c.tee_(v)
+    c.b(0xBF)
+    c.tee_(d)
+    c.get_(d)
+    c.b(0x61)
+    c.b(0x04)
+    c.b(TD)
+    c.get_(d)
+    c.b(0x05)
+    c.get_(v)
+    c.call_(RT_NUM)
+    c.b(0x0B)
+    free(mut c, TL, v)
+    free(mut c, TD, d)
 }
 
 fn self_f(mut c: C, off: u64) {
@@ -417,10 +438,10 @@ fn random(mut c: C, n: N) {
     val(mut c, n.b)
     c.set_(vb)
     c.get_(va)
-    c.call_(RT_NUM)
+    to_num(mut c)
     c.tee_(x)
     c.get_(vb)
-    c.call_(RT_NUM)
+    to_num(mut c)
     c.b(0x61)
     c.b(0x04)
     c.b(TD)
@@ -454,7 +475,7 @@ fn ns(mut c: C, i: u64) {
             c.b(0xBF)
             chk(mut c)
         } else {
-            c.call_(RT_NUM)
+            to_num(mut c)
         }
         return
     }
