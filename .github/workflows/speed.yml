@@ -1,0 +1,39 @@
+# The speed table in FastWarp's README. Runs on Macs because GitHub's Linux machines have no GPU: there, drawing
+# in software dominates and flatters whichever engine draws less. Projects are other people's work and are never uploaded.
+name: Speed
+on:
+  workflow_dispatch:
+    inputs:
+      ids: { description: "Project IDs separated by spaces (empty: all in tools/corpus/projects.json)", default: "" }
+      reps: { description: "Repetitions of each project", default: "3" }
+permissions: { contents: read, actions: read }
+
+jobs:
+  measure:
+    runs-on: macos-15
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: { part: [1, 2, 3, 4, 5] }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: Take the newest wasm built on main
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh run download "$(gh run list -w ci.yml -b main -s success -L 1 --json databaseId -q '.[0].databaseId')" -n wasm -D dist
+      - run: sh tools/ref/setup.sh && node tools/ref/build.mjs && cd tools/ref && npx playwright-core install --only-shell chromium
+      - name: Measure
+        env: { IDS: "${{ inputs.ids }}", REPS: "${{ inputs.reps }}", PART: "${{ matrix.part }}/5" }
+        run: |
+          CHROME=$(find ~/Library/Caches/ms-playwright -type f \( -name headless_shell -o -name chrome-headless-shell \) | head -1)
+          export CHROME
+          ids=$(node -e '
+            const ids = process.env.IDS.split(/\s+/).filter(Boolean);
+            if (ids.some(id => !/^\d+$/.test(id))) throw new Error("bad id");
+            const all = ids.length ? ids : Object.values(JSON.parse(require("fs").readFileSync("tools/corpus/projects.json"))).flat();
+            const [part, of] = process.env.PART.split("/").map(Number);
+            console.log(all.filter((_, i) => i % of === part - 1).join(" "));')
+          [ -n "$ids" ] || exit 0
+          node tools/corpus/fetch.mjs $ids
+          node tools/conform/real.mjs --gpu --frames 150 --skip 30 --limit 10000 --reps "$REPS" $ids

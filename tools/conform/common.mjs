@@ -17,7 +17,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
     if (!a.startsWith('--')) { pos.push(a); continue; }
     const eq = a.indexOf('=');
     if (eq >= 0) opt[a.slice(2, eq)] = a.slice(eq + 1);
-    else if (!['capture', 'virtual', 'raw', 'shots', 'fresh'].includes(a.slice(2)) && i + 1 < argv.length && !argv[i + 1].startsWith('--')) opt[a.slice(2)] = argv[++i];
+    else if (!['capture', 'virtual', 'raw', 'shots', 'fresh', 'gpu'].includes(a.slice(2)) && i + 1 < argv.length && !argv[i + 1].startsWith('--')) opt[a.slice(2)] = argv[++i];
     else opt[a.slice(2)] = true;
   }
   return { opt, pos };
