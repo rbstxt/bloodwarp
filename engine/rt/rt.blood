@@ -471,28 +471,40 @@ priv fn js_number_units(x: f64) -> u32 needs { std.Unsafe, Heap } {
                 u = u / 10u64
                 places -= 1u64
             }
-            let digits: u64 = 1u64
-            let q: u64 = u / 10u64
-            while q != 0u64 {
-                digits += 1u64
-                q = q / 10u64
-            }
-            if digits <= places { digits = places + 1u64 }
-            let total: u64 = digits + (if places > 0u64 { 1u64 } else { 0u64 }) + (if x < 0.0 { 1u64 } else { 0u64 })
-            let at: u64 = total
-            let done: u64 = 0u64
-            while done < digits {
-                if done == places && places > 0u64 {
-                    at -= 1u64
-                    wr16(SCRATCH_TEXT + at * 2u64, 46u16)
+            let tmp: u64 = SCRATCH_DIGITS
+            let neg: bool = x < 0.0
+            let ln: u64 = 0u64
+            let lp: u64 = 0u64
+            let lu: u64 = u
+            if places == 0u64 {
+                while lu != 0u64 {
+                    wr16(tmp + ln * 2u64, (48u64 + lu % 10u64).to_u16())
+                    ln += 1u64
+                    lu = lu / 10u64
                 }
-                at -= 1u64
-                wr16(SCRATCH_TEXT + at * 2u64, (48u64 + u % 10u64).to_u16())
-                u = u / 10u64
-                done += 1u64
+            } else {
+                let min_digits: u64 = places + 1u64
+                while lu != 0u64 || lp < min_digits {
+                    if lp == places {
+                        wr16(tmp + ln * 2u64, 46u16)
+                        ln += 1u64
+                    }
+                    wr16(tmp + ln * 2u64, (48u64 + lu % 10u64).to_u16())
+                    ln += 1u64
+                    lu = lu / 10u64
+                    lp += 1u64
+                }
             }
-            if x < 0.0 { wr16(SCRATCH_TEXT, 45u16) }
-            return total.to_u32()
+            if neg {
+                wr16(tmp + ln * 2u64, 45u16)
+                ln += 1u64
+            }
+            let li: u64 = 0u64
+            while li < ln {
+                wr16(SCRATCH_TEXT + li * 2u64, rd16(tmp + (ln - 1u64 - li) * 2u64))
+                li += 1u64
+            }
+            return ln.to_u32()
         }
     }
 
@@ -937,7 +949,7 @@ pub fn rt_eq_join(a: u64, b: u64, c: u64) -> u32 {
 @export("rt_letter_is")
 pub fn rt_letter_is(index: f64, v: u64, unit: u32) -> u32 {
     provide { std.Unsafe, Heap } {
-        let l: u64 = letter_inner(index, v)
+        let l: u64 = letter_inner(js_int32_number(index).to_f64(), v)
         let p: u64 = str_ptr(l)
         if rd32(p) == 1u32 && lower_unit(rd16(str_data(p))).to_u32() == unit { 1u32 } else { 0u32 }
     }
@@ -968,8 +980,16 @@ priv fn lower_unit(c: u16) -> u16 {
 @overflow(wrap)
 priv fn utf16_equal_exact(ap: u64, alen: u64, bp: u64, blen: u64) -> bool needs { std.Unsafe, Heap } {
     if alen != blen { return false }
-    for i in 0..alen {
-        if rd16(ap + i * 2u64) != rd16(bp + i * 2u64) { return false }
+    let n: u64 = alen / 4u64
+    let i: u64 = 0u64
+    while i < n {
+        if rd64(ap + i * 8u64) != rd64(bp + i * 8u64) { return false }
+        i += 1u64
+    }
+    let j: u64 = n * 4u64
+    while j < alen {
+        if rd16(ap + j * 2u64) != rd16(bp + j * 2u64) { return false }
+        j += 1u64
     }
     true
 }
@@ -1117,6 +1137,19 @@ priv fn rough_num(p: u64) -> f64 needs { std.Unsafe, Heap } {
 }
 
 @overflow(wrap)
+priv fn non_numeric_start(c: u16) -> bool {
+    if c == 73u16 { return false } // 'I' of Infinity
+    if c >= 48u16 && c <= 57u16 { return false }
+    if c == 43u16 || c == 45u16 || c == 46u16 { return false }
+    if c < 128u16 {
+        if c == 9u16 || c == 10u16 || c == 11u16 || c == 12u16 || c == 13u16 || c == 32u16 { return false }
+        return true
+    }
+    if is_js_space(c) { return false }
+    true
+}
+
+@overflow(wrap)
 priv fn eq_inner(a: u64, b: u64) -> u32 needs { std.Unsafe, Heap } {
     if a == b && !is_num(a) { return 1u32 }
     if is_num(a) && is_num(b) {
@@ -1128,12 +1161,20 @@ priv fn eq_inner(a: u64, b: u64) -> u32 needs { std.Unsafe, Heap } {
         let p: u64 = str_ptr(a)
         let q: u64 = str_ptr(b)
         let len: u32 = rd32(p)
-        let c: u16 = rd16(str_data(p))
-        let d: u16 = rd16(str_data(q))
-        if len == rd32(q) {
-            // Identical text is equal whichever way it is read.
-            if c == d && utf16_equal_exact(str_data(p), len.to_u64(), str_data(q), len.to_u64()) { return 1u32 }
-            if len == 1u32 && c != 9u16 && d != 9u16 { return (if lower_unit(c) == lower_unit(d) { 1u32 } else { 0u32 }) }
+        let qlen: u32 = rd32(q)
+        if len != 0u32 && qlen != 0u32 {
+            let c: u16 = rd16(str_data(p))
+            let d: u16 = rd16(str_data(q))
+            if len == qlen {
+                // Identical text is equal whichever way it is read.
+                if c == d && utf16_equal_exact(str_data(p), len.to_u64(), str_data(q), qlen.to_u64()) { return 1u32 }
+                if len == 1u32 && c != 9u16 && d != 9u16 { return (if lower_unit(c) == lower_unit(d) { 1u32 } else { 0u32 }) }
+            }
+            // If either text cannot be a number at all, only the folded text matters.
+            if non_numeric_start(c) || non_numeric_start(d) {
+                if len != qlen { return 0u32 }
+                return (if lower_compare_units(str_data(p), len.to_u64(), str_data(q), qlen.to_u64()) == 0 { 1u32 } else { 0u32 })
+            }
         }
     }
     if is_str(a) && is_str(b) {
@@ -1201,6 +1242,39 @@ pub fn rt_gt(a: u64, b: u64) -> u32 {
 
 @overflow(wrap)
 priv fn join_inner(a: u64, b: u64) -> u64 needs { std.Unsafe, Heap } {
+    // One number and a short text: write the digits straight into the result
+    // instead of allocating and copying the number's text first.
+    if is_num(a) && is_str(b) {
+        let bp: u64 = str_ptr(b)
+        let blen: u32 = rd32(bp)
+        if blen != 0u32 {
+            let nlen: u32 = js_number_units(std.f64.from_bits(a))
+            let total: u64 = nlen.to_u64() + blen.to_u64()
+            if total < 48u64 {
+                let p: u32 = alloc_string(total.to_u32())
+                if p == rd32(ctrl(C_EMPTY)) { return empty_value() }
+                let to: u64 = str_data(p.to_u64())
+                copy_units(to, SCRATCH_TEXT, nlen.to_u64())
+                copy_units(to + nlen.to_u64() * 2u64, str_data(bp), blen.to_u64())
+                return box_str_ptr(p)
+            }
+        }
+    } else if is_str(a) && is_num(b) {
+        let ap: u64 = str_ptr(a)
+        let alen: u32 = rd32(ap)
+        if alen != 0u32 {
+            let nlen: u32 = js_number_units(std.f64.from_bits(b))
+            let total: u64 = alen.to_u64() + nlen.to_u64()
+            if total < 48u64 {
+                let p: u32 = alloc_string(total.to_u32())
+                if p == rd32(ctrl(C_EMPTY)) { return empty_value() }
+                let to: u64 = str_data(p.to_u64())
+                copy_units(to, str_data(ap), alen.to_u64())
+                copy_units(to + alen.to_u64() * 2u64, SCRATCH_TEXT, nlen.to_u64())
+                return box_str_ptr(p)
+            }
+        }
+    }
     let av: u64 = if is_str(a) { a } else { string_value_inner(a) }
     let bv: u64 = if is_str(b) { b } else { string_value_inner(b) }
     let ap: u64 = str_ptr(av)
@@ -1299,6 +1373,13 @@ pub fn rt_letter(index: f64, v: u64) -> u64 {
     provide { std.Unsafe, Heap } { letter_inner(index, v) }
 }
 
+// TurboWarp's NUMBER_INDEX cast for expressions that are not statically integers: |0.
+@overflow(wrap)
+@export("rt_letter_32")
+pub fn rt_letter_32(index: f64, v: u64) -> u64 {
+    provide { std.Unsafe, Heap } { letter_inner(js_int32_number(index).to_f64(), v) }
+}
+
 @overflow(wrap)
 @export("rt_length")
 pub fn rt_length(v: u64) -> f64 {
@@ -1331,8 +1412,15 @@ pub fn rt_contains(a: u64, b: u64) -> u32 {
         let i: u64 = 0u64
         if blen == 1u64 {
             let unit: u16 = lower_unit(rd16(str_data(bp)))
+            let ad: u64 = str_data(ap)
             while i < alen {
-                if lower_unit(rd16(str_data(ap) + i * 2u64)) == unit { return 1u32 }
+                let c: u16 = rd16(ad + i * 2u64)
+                if c < 128u16 {
+                    let f: u16 = if c >= 65u16 && c <= 90u16 { c + 32u16 } else { c }
+                    if f == unit { return 1u32 }
+                } else if lower_unit(c) == unit {
+                    return 1u32
+                }
                 i += 1u64
             }
             return 0u32

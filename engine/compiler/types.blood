@@ -74,6 +74,7 @@ pub struct C {
     sm: bool, st: u64, noisy: u64, slots: u64, nest: u64, labels: u64, places: Vec<u64>, starts: Vec<u64>, fixes: Vec<Fix>, inproc: bool, retv: bool,
     have: Vec<u64>, loc: Vec<u64>, locd: Vec<u64>, cold: bool, solo: bool, again: u64, mods: Vec<bool>, acc: Vec<bool>,
     types: Vec<Vec<u8>>, ftypes: Vec<u64>,
+    tys: Vec<u32>, endst: Vec<Vec<u32>>, pstat: Vec<u8>,
     info: Vec<u8>, inforel: Vec<u64>, unsup: Vec<R>
 }
 
@@ -89,5 +90,5 @@ pub fn C.new(move src: Vec<u8>) -> C {
         lt: [], fi: [], fl: [], fd: [], np: 0, vl: 0, ti: [], tl: [], td: [],
         sm: false, st: 0, noisy: 0, slots: 0, nest: 0, labels: 0, places: [], starts: [], fixes: [], inproc: false, retv: false,
         have: [], loc: [], locd: [], cold: false, solo: false, again: NONE, mods: [], acc: [],
-        types: [], ftypes: [], info: [], inforel: [], unsup: [] }
+        types: [], ftypes: [], tys: [], endst: [], pstat: [], info: [], inforel: [], unsup: [] }
 }

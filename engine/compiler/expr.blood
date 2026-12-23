@@ -552,18 +552,26 @@ fn nv(mut c: C, i: u64) {
 
 /// 静的に整数と分かる添字。TurboWarpはこのとき32ビットへの折り返しをしない
 fn whole(c: C, i: u64) -> bool {
-    let n = c.ns[i]
-    if n.op is .Num | .Str { return cnum(c, i) == cnum(c, i).floor() }
-    if n.op is .Add | .Sub | .Mul { return whole(c, n.a) && whole(c, n.b) }
-    n.op is .Floor | .Ceil | .Round | .Len | .Find | .StrLen | .CosNum | .BackNum
+    let t = c.tys[i]
+    t != 0u32 && (t & (0x1fffu32 ^ 0x1bbu32)) == 0u32
 }
 
 /// 折り返しで範囲内に入りうる大きな値を、必ず範囲外になる値へ寄せる
 fn unwrapped(mut c: C) {
+    let x = local(mut c, TD)
     c.f64(2000000000.0)
     c.b(0xA4)
     c.f64(-1.0)
     c.b(0xA5)
+    c.set_(x)
+    // NaN cannot index a list or string: keep it out of range too.
+    c.f64(-1.0)
+    c.get_(x)
+    c.get_(x)
+    c.get_(x)
+    c.b(0x62)
+    c.b(0x1B)
+    free(mut c, TD, x)
 }
 
 /// 厳密な経路の値
@@ -717,10 +725,11 @@ pub fn val(mut c: C, i: u64) {
             c.call_(RT_JOIN)
         }
         .Letter => {
+            let w = whole(c, n.a)
             numx(mut c, n.a)
-            if whole(c, n.a) { unwrapped(mut c) }
+            if w { unwrapped(mut c) }
             val(mut c, n.b)
-            c.call_(RT_LETTER)
+            if w { c.call_(RT_LETTER) } else { c.call_(RT_LETTER_32) }
         }
         .CosName => {
             c.addr(c.names)

@@ -27,6 +27,7 @@ pub fn analyze(mut c: C) {
         let y = yields(mut c, c.scripts[i].body, false, NONE)
         c.scripts[i].y = y
     }
+    index_types(mut c)
 }
 
 /// どのスプライトがクローンされうるか。名前が実行時に決まるなら全部
@@ -515,4 +516,650 @@ fn yields(mut c: C, head: u64, warp: bool, me: u64) -> bool {
         i = s.nx
     }
     any
+}
+
+// TurboWarp compiler InputType bits (compiler/enums.js) and its type state flow.
+// Used only to decide whether an index operand is always NUMBER_INDEX (no 32-bit
+// wrap) or may be fractional/other (TurboWarp wraps with |0 / listGet). The
+// runtime fast paths add no work for this.
+const TY_POS_INF: u32 = 0x001
+const TY_POS_INT: u32 = 0x002
+const TY_POS_FRACT: u32 = 0x004
+const TY_POS_REAL: u32 = 0x006
+const TY_ZERO: u32 = 0x008
+const TY_NEG_ZERO: u32 = 0x010
+const TY_NEG_INT: u32 = 0x020
+const TY_NEG_FRACT: u32 = 0x040
+const TY_NEG_REAL: u32 = 0x060
+const TY_NEG_INF: u32 = 0x080
+const TY_NAN: u32 = 0x100
+const TY_ANY_ZERO: u32 = 0x018
+const TY_INF: u32 = 0x081
+const TY_POS: u32 = 0x007
+const TY_NEG: u32 = 0x0e0
+const TY_WHOLE: u32 = 0x00a
+const TY_INT: u32 = 0x03a
+const TY_INDEX: u32 = 0x1bb
+const TY_FRACT: u32 = 0x044
+const TY_REAL: u32 = 0x07e
+const TY_NUMBER: u32 = 0x0ff
+const TY_NUMBER_OR_NAN: u32 = 0x1ff
+const TY_INTERPRETABLE: u32 = 0x12ff
+const TY_STRING_NUM: u32 = 0x200
+const TY_STRING_NAN: u32 = 0x400
+const TY_STRING_BOOL: u32 = 0x800
+const TY_STRING: u32 = 0xe00
+const TY_BOOL: u32 = 0x1000
+const TY_BOOL_INTERPRETABLE: u32 = 0x1800
+const TY_ANY: u32 = 0x1fff
+
+fn ty_of_num(x: f64) -> u32 {
+    if x != x { return TY_NAN }
+    if x == std.f64.INFINITY { return TY_POS_INF }
+    if x == std.f64.NEG_INFINITY { return TY_NEG_INF }
+    if x == 0.0 {
+        if x.to_bits() == std.f64.SIGN { return TY_NEG_ZERO } else { return TY_ZERO }
+    }
+    if x < 0.0 {
+        if x == x.floor() { return TY_NEG_INT } else { return TY_NEG_FRACT }
+    }
+    if x == x.floor() { return TY_POS_INT }
+    TY_POS_FRACT
+}
+
+fn ty_of_cast_const(x: f64) -> u32 {
+    if x != x { return TY_ZERO }
+    if x == 0.0 {
+        if x.to_bits() == std.f64.SIGN { return TY_NEG_ZERO } else { return TY_ZERO }
+    }
+    ty_of_num(x)
+}
+
+fn ty_of_constant_number(x: f64) -> u32 {
+    if x == 0.0 { TY_ZERO } else { ty_of_num(x) }
+}
+
+fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+}
+
+fn radix_digit(b: u8, radix: u32) -> i32 {
+    let d: i32 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_i32() }
+        else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_i32() }
+        else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_i32() }
+        else { -1 }
+    if d >= 0 && d < radix.to_i32() { d } else { -1 }
+}
+
+// JavaScript Number(text) for a constant string, enough for type classification.
+fn js_text_num(c: C, r: R) -> f64 {
+    let s = r.s
+    let e = r.e
+    while s < e && is_ws_byte(c.src[s]) { s += 1 }
+    while e > s && is_ws_byte(c.src[e - 1]) { e -= 1 }
+    if s == e { return 0.0 }
+    if c.src[s] == 48u8 && s + 1u64 < e {
+        let k = c.src[s + 1u64]
+        let radix: u32 = 0u32
+        if k == 120u8 || k == 88u8 { radix = 16u32 }
+        if k == 98u8 || k == 66u8 { radix = 2u32 }
+        if k == 111u8 || k == 79u8 { radix = 8u32 }
+        if radix != 0u32 {
+            if s + 2u64 == e { return std.f64.NAN }
+            let v: f64 = 0.0
+            let any = false
+            let j = s + 2u64
+            while j < e {
+                let d = radix_digit(c.src[j], radix)
+                if d < 0 { return std.f64.NAN }
+                v = v * radix.to_f64() + d.to_f64()
+                any = true
+                j += 1
+            }
+            if !any { return std.f64.NAN }
+            return v
+        }
+    }
+    let a = s
+    if c.src[a] == 43u8 {
+        a += 1
+        if a >= e { return std.f64.NAN }
+        if c.src[a] == 43u8 || c.src[a] == 45u8 { return std.f64.NAN }
+    }
+    if c.src[a] == 45u8 && a + 1u64 < e {
+        if c.src[a + 1u64] == 43u8 || c.src[a + 1u64] == 45u8 { return std.f64.NAN }
+    }
+    let n = number(c, R { s: a, e: e })
+    if n.ok { n.v } else { std.f64.NAN }
+}
+
+fn cast_number_ty(mut c: C, i: u64) -> u32 {
+    let n = c.ns[i]
+    if n.op == Op.Str { return ty_of_cast_const(js_text_num(c, c.strs[n.a].r)) }
+    if n.op == Op.Num { return ty_of_cast_const(n.f) }
+    if n.op == Op.True { return TY_POS_INT }
+    let t = c.tys[i]
+    if (t & (TY_ANY ^ TY_NUMBER)) == 0u32 { t } else { TY_NUMBER }
+}
+
+fn ty_add(a: u32, b: u32) -> u32 {
+    let r: u32 = 0u32
+    if ((a & TY_POS_INF) != 0u32 && (b & TY_NEG_INF) != 0u32) || ((a & TY_NEG_INF) != 0u32 && (b & TY_POS_INF) != 0u32) { r |= TY_NAN }
+    let frac = (a & TY_FRACT) != 0u32 || (b & TY_FRACT) != 0u32
+    if (a & TY_POS) != 0u32 || (b & TY_POS) != 0u32 {
+        r |= TY_POS_INT | TY_POS_INF
+        if frac { r |= TY_POS_FRACT }
+    }
+    if (a & TY_NEG) != 0u32 || (b & TY_NEG) != 0u32 {
+        r |= TY_NEG_INT | TY_NEG_INF
+        if frac { r |= TY_NEG_FRACT }
+    }
+    if ((a & TY_POS_REAL) != 0u32 && (b & TY_NEG_REAL) != 0u32) ||
+       ((a & TY_NEG_REAL) != 0u32 && (b & TY_POS_REAL) != 0u32) ||
+       ((a & TY_ZERO) != 0u32 && (b & TY_ZERO) != 0u32) ||
+       ((a & TY_ZERO) != 0u32 && (b & TY_NEG_ZERO) != 0u32) ||
+       ((a & TY_NEG_ZERO) != 0u32 && (b & TY_ZERO) != 0u32) { r |= TY_ZERO }
+    if (a & TY_NEG_ZERO) != 0u32 && (b & TY_NEG_ZERO) != 0u32 { r |= TY_NEG_ZERO }
+    r
+}
+
+fn ty_sub(a: u32, b: u32) -> u32 {
+    let r: u32 = 0u32
+    if ((a & TY_POS_INF) != 0u32 && (b & TY_POS_INF) != 0u32) || ((a & TY_NEG_INF) != 0u32 && (b & TY_NEG_INF) != 0u32) { r |= TY_NAN }
+    let frac = (a & TY_FRACT) != 0u32 || (b & TY_FRACT) != 0u32
+    if (a & TY_POS) != 0u32 || (b & TY_NEG) != 0u32 {
+        r |= TY_POS_INT | TY_POS_INF
+        if frac { r |= TY_POS_FRACT }
+    }
+    if (a & TY_NEG) != 0u32 || (b & TY_POS) != 0u32 {
+        r |= TY_NEG_INT | TY_NEG_INF
+        if frac { r |= TY_NEG_FRACT }
+    }
+    if ((a & TY_POS_REAL) != 0u32 && (b & TY_POS_REAL) != 0u32) ||
+       ((a & TY_NEG_REAL) != 0u32 && (b & TY_NEG_REAL) != 0u32) ||
+       ((a & TY_ZERO) != 0u32 && (b & TY_ZERO) != 0u32) ||
+       ((a & TY_ZERO) != 0u32 && (b & TY_NEG_ZERO) != 0u32) ||
+       ((a & TY_NEG_ZERO) != 0u32 && (b & TY_NEG_ZERO) != 0u32) { r |= TY_ZERO }
+    if (a & TY_NEG_ZERO) != 0u32 && (b & TY_ZERO) != 0u32 { r |= TY_NEG_ZERO }
+    r
+}
+
+fn ty_mul(a: u32, b: u32) -> u32 {
+    let r: u32 = 0u32
+    if ((a & TY_INF) != 0u32 && (b & TY_ANY_ZERO) != 0u32) || ((a & TY_ANY_ZERO) != 0u32 && (b & TY_INF) != 0u32) { r |= TY_NAN }
+    let frac = (a & TY_FRACT) != 0u32 || (b & TY_FRACT) != 0u32
+    if ((a & TY_POS) != 0u32 && (b & TY_POS) != 0u32) || ((a & TY_NEG) != 0u32 && (b & TY_NEG) != 0u32) {
+        r |= TY_POS_INT | TY_POS_INF
+        if frac { r |= TY_POS_FRACT }
+    }
+    if ((a & TY_POS) != 0u32 && (b & TY_NEG) != 0u32) || ((a & TY_NEG) != 0u32 && (b & TY_POS) != 0u32) {
+        r |= TY_NEG_INT | TY_NEG_INF
+        if frac { r |= TY_NEG_FRACT }
+    }
+    if ((a & TY_ZERO) != 0u32 && (b & TY_ZERO) != 0u32) ||
+       ((a & TY_NEG_ZERO) != 0u32 && (b & TY_NEG_ZERO) != 0u32) ||
+       ((a & TY_ZERO) != 0u32 && (b & TY_POS_REAL) != 0u32) ||
+       ((a & TY_NEG_ZERO) != 0u32 && (b & TY_NEG_REAL) != 0u32) ||
+       ((a & TY_POS_REAL) != 0u32 && (b & TY_ZERO) != 0u32) ||
+       ((a & TY_NEG_REAL) != 0u32 && (b & TY_NEG_ZERO) != 0u32) ||
+       ((a & TY_FRACT) != 0u32 && (b & TY_FRACT) != 0u32) { r |= TY_ZERO }
+    if ((a & TY_ZERO) != 0u32 && (b & TY_NEG_ZERO) != 0u32) ||
+       ((a & TY_NEG_ZERO) != 0u32 && (b & TY_ZERO) != 0u32) ||
+       ((a & TY_NEG_ZERO) != 0u32 && (b & TY_POS_REAL) != 0u32) ||
+       ((a & TY_ZERO) != 0u32 && (b & TY_NEG_REAL) != 0u32) ||
+       ((a & TY_POS_REAL) != 0u32 && (b & TY_NEG_ZERO) != 0u32) ||
+       ((a & TY_NEG_REAL) != 0u32 && (b & TY_ZERO) != 0u32) ||
+       ((a & TY_NEG_REAL) != 0u32 && (b & TY_POS_REAL) != 0u32) ||
+       ((a & TY_POS_REAL) != 0u32 && (b & TY_NEG_REAL) != 0u32) { r |= TY_NEG_ZERO }
+    r
+}
+
+fn ty_div(a: u32, b: u32) -> u32 {
+    let r: u32 = 0u32
+    if ((a & TY_ANY_ZERO) != 0u32 && (b & TY_ANY_ZERO) != 0u32) ||
+       ((a & TY_INF) != 0u32 && (b & TY_INF) != 0u32) ||
+       ((a & TY_ANY_ZERO) != 0u32 && (b & TY_NAN) != 0u32) { r |= TY_NAN }
+    if ((a & TY_POS) != 0u32 && (b & TY_POS) != 0u32) || ((a & TY_NEG) != 0u32 && (b & TY_NEG) != 0u32) { r |= TY_POS }
+    if ((a & TY_NEG) != 0u32 && (b & TY_ZERO) != 0u32) ||
+       ((a & TY_POS) != 0u32 && (b & TY_NEG_ZERO) != 0u32) ||
+       ((a & TY_NEG_REAL) != 0u32 && (b & TY_POS_REAL) != 0u32) ||
+       ((a & TY_POS_REAL) != 0u32 && (b & TY_NEG_REAL) != 0u32) { r |= TY_NEG_INF }
+    if ((a & TY_POS) != 0u32 && (b & TY_ZERO) != 0u32) ||
+       ((a & TY_NEG) != 0u32 && (b & TY_NEG_ZERO) != 0u32) ||
+       ((a & TY_POS_REAL) != 0u32 && (b & TY_POS_REAL) != 0u32) ||
+       ((a & TY_NEG_REAL) != 0u32 && (b & TY_NEG_REAL) != 0u32) { r |= TY_POS_INF }
+    if ((a & TY_POS) != 0u32 && (b & TY_NEG) != 0u32) || ((a & TY_NEG) != 0u32 && (b & TY_POS) != 0u32) { r |= TY_NEG }
+    if ((a & TY_ZERO) != 0u32 && (b & TY_POS) != 0u32) ||
+       ((a & TY_NEG_ZERO) != 0u32 && (b & TY_NEG) != 0u32) ||
+       ((a & TY_POS_REAL) != 0u32 && (b & TY_POS_REAL) != 0u32) ||
+       ((a & TY_NEG_REAL) != 0u32 && (b & TY_NEG_REAL) != 0u32) ||
+       ((a & TY_POS) != 0u32 && (b & TY_POS_INF) != 0u32) ||
+       ((a & TY_NEG) != 0u32 && (b & TY_NEG_INF) != 0u32) { r |= TY_ZERO }
+    if ((a & TY_NEG_ZERO) != 0u32 && (b & TY_POS) != 0u32) ||
+       ((a & TY_ZERO) != 0u32 && (b & TY_NEG) != 0u32) ||
+       ((a & TY_NEG_REAL) != 0u32 && (b & TY_POS_REAL) != 0u32) ||
+       ((a & TY_POS_REAL) != 0u32 && (b & TY_NEG_REAL) != 0u32) ||
+       ((a & TY_POS) != 0u32 && (b & TY_NEG_INF) != 0u32) ||
+       ((a & TY_NEG) != 0u32 && (b & TY_POS_INF) != 0u32) { r |= TY_NEG_ZERO }
+    r
+}
+
+fn const_value(c: C, i: u64) -> f64 {
+    let n = c.ns[i]
+    if n.op == Op.Num { return n.f }
+    if n.op == Op.Str { return js_text_num(c, c.strs[n.a].r) }
+    if n.op == Op.True { return 1.0 }
+    std.f64.NAN
+}
+
+fn is_const_node(c: C, i: u64) -> bool {
+    let o = c.ns[i].op
+    o is .Num | .Str | .True
+}
+
+fn is_int_const(c: C, i: u64) -> bool {
+    let n = c.ns[i]
+    if n.op == Op.Num { return n.f != n.f || n.f == n.f.floor() }
+    if n.op == Op.Str {
+        let r = c.strs[n.a].r
+        for k in r.s..r.e { if c.src[k] == '.' { return false } }
+        return true
+    }
+    if n.op == Op.True { return true }
+    false
+}
+
+fn random_ty(c: C, i: u64) -> u32 {
+    let n = c.ns[i]
+    if is_const_node(c, n.a) && is_const_node(c, n.b) {
+        let x = const_value(c, n.a)
+        let y = const_value(c, n.b)
+        if x == y {
+            // createConstantInput(number) stringifies -0 to "0" and gives integer types.
+            if x == 0.0 { return TY_ZERO }
+            return ty_of_num(x)
+        }
+    }
+    TY_NUMBER_OR_NAN
+}
+
+fn of_ty(mut c: C, n: N) -> u32 {
+    let pn = c.ns[n.b]
+    if pn.op != Op.Str { return TY_ANY }
+    let pr = c.strs[pn.a].r
+    if eqs(c, pr, "volume") { return TY_POS_REAL | TY_ZERO }
+    let on = c.ns[n.a]
+    if on.op != Op.Str { return TY_ANY }
+    let or = c.strs[on.a].r
+    if eqs(c, or, "_stage_") {
+        if eqs(c, pr, "background #") || eqs(c, pr, "backdrop #") { return TY_POS_INT }
+        if eqs(c, pr, "backdrop name") { return TY_STRING }
+        return TY_ANY
+    }
+    if eqs(c, pr, "x position") || eqs(c, pr, "y position") { return TY_NUMBER }
+    if eqs(c, pr, "direction") { return TY_REAL }
+    if eqs(c, pr, "costume #") { return TY_POS_INT | TY_ZERO }
+    if eqs(c, pr, "costume name") { return TY_STRING | TY_ZERO }
+    if eqs(c, pr, "size") { return TY_POS | TY_ZERO }
+    TY_ANY
+}
+
+fn expr_ty(mut c: C, i: u64, state: Vec<u32>) -> u32 {
+    let n = c.ns[i]
+    let t: u32 = TY_ANY
+    match n.op {
+        .Num => { t = ty_of_num(n.f) }
+        .Str => { t = TY_STRING }
+        .True => { t = TY_BOOL }
+        .Arg => { t = TY_ANY }
+        .Var => {
+            let v = state[n.a]
+            t = if v == 0u32 { TY_ANY } else { v }
+        }
+        .Get => {
+            let _ = expr_ty(mut c, n.b, state)
+            t = TY_ANY
+        }
+        .Len => { t = TY_POS_INT | TY_ZERO }
+        .Has => {
+            let _ = expr_ty(mut c, n.b, state)
+            t = TY_BOOL
+        }
+        .Find => {
+            let _ = expr_ty(mut c, n.b, state)
+            t = TY_POS_INT | TY_ZERO
+        }
+        .Contents => { t = TY_STRING }
+        .Add | .Sub | .Mul | .Div => {
+            let _ = expr_ty(mut c, n.a, state)
+            let _ = expr_ty(mut c, n.b, state)
+            let a = cast_number_ty(mut c, n.a)
+            let b = cast_number_ty(mut c, n.b)
+            if n.op == Op.Add { t = ty_add(a, b) }
+            else if n.op == Op.Sub { t = ty_sub(a, b) }
+            else if n.op == Op.Mul { t = ty_mul(a, b) }
+            else { t = ty_div(a, b) }
+        }
+        .Mod => {
+            let _ = expr_ty(mut c, n.a, state)
+            let _ = expr_ty(mut c, n.b, state)
+            t = TY_NUMBER_OR_NAN
+        }
+        .Round => {
+            let _ = expr_ty(mut c, n.a, state)
+            t = TY_INT | TY_INF
+        }
+        .Abs => {
+            let _ = expr_ty(mut c, n.a, state)
+            t = TY_POS | TY_ZERO
+        }
+        .Floor | .Ceil => {
+            let _ = expr_ty(mut c, n.a, state)
+            t = TY_INT | TY_INF
+        }
+        .Sqrt | .Sin | .Cos | .Tan | .Asin | .Acos | .Ln | .Log => {
+            let _ = expr_ty(mut c, n.a, state)
+            t = TY_NUMBER_OR_NAN
+        }
+        .Atan | .Exp | .Pow10 => {
+            let _ = expr_ty(mut c, n.a, state)
+            t = TY_NUMBER
+        }
+        .Lt | .Gt | .Eq | .And | .Or => {
+            let _ = expr_ty(mut c, n.a, state)
+            let _ = expr_ty(mut c, n.b, state)
+            t = TY_BOOL
+        }
+        .Not => {
+            let _ = expr_ty(mut c, n.a, state)
+            t = TY_BOOL
+        }
+        .Join => {
+            let _ = expr_ty(mut c, n.a, state)
+            let _ = expr_ty(mut c, n.b, state)
+            t = TY_STRING
+        }
+        .Letter => {
+            let _ = expr_ty(mut c, n.a, state)
+            let _ = expr_ty(mut c, n.b, state)
+            t = TY_STRING
+        }
+        .StrLen => {
+            let _ = expr_ty(mut c, n.a, state)
+            t = TY_POS_INT | TY_ZERO
+        }
+        .Contains | .ColorTouch => {
+            let _ = expr_ty(mut c, n.a, state)
+            let _ = expr_ty(mut c, n.b, state)
+            t = TY_BOOL
+        }
+        .Touching | .TouchColor | .Key => {
+            let _ = expr_ty(mut c, n.a, state)
+            t = TY_BOOL
+        }
+        .MouseDown | .Online => { t = TY_BOOL }
+        .Random => {
+            let _ = expr_ty(mut c, n.a, state)
+            let _ = expr_ty(mut c, n.b, state)
+            t = random_ty(c, i)
+        }
+        .X | .Y | .MouseX | .MouseY | .Days | .Dist => { t = TY_NUMBER }
+        .Dir => { t = TY_REAL }
+        .Size => { t = TY_POS | TY_ZERO }
+        .Timer => { t = TY_POS_REAL | TY_ZERO }
+        .CosNum | .BackNum => { t = TY_POS_INT }
+        .CosName | .BackName | .Answer | .User | .LastKey | .UserId => { t = TY_STRING }
+        .Current => { t = TY_POS_INT | TY_ZERO }
+        .Of => {
+            let _ = expr_ty(mut c, n.a, state)
+            let _ = expr_ty(mut c, n.b, state)
+            t = of_ty(mut c, n)
+        }
+        .Call => {
+            let k = n.a
+            let p = c.args[k]
+            for j in 0..c.ps[p].an {
+                let _ = expr_ty(mut c, c.args[k + 1u64 + j], state)
+            }
+            t = TY_ANY
+        }
+        _ => { t = TY_ANY }
+    }
+    c.tys[i] = t
+    t
+}
+
+fn new_state(c: C) -> Vec<u32> { Vec.filled<u32>(c.vs.len(), 0u32) }
+
+fn state_set(mut s: Vec<u32>, i: u64, t: u32) -> bool {
+    if s[i] == t { false } else { s[i] = t; true }
+}
+
+fn state_clear(mut s: Vec<u32>) -> bool {
+    let changed = false
+    for i in 0..s.len() {
+        if s[i] != 0u32 { s[i] = 0u32; changed = true }
+    }
+    changed
+}
+
+fn state_or(mut a: Vec<u32>, b: Vec<u32>) -> bool {
+    let changed = false
+    for i in 0..a.len() {
+        let av = a[i]
+        let bv = b[i]
+        if av == 0u32 && bv == 0u32 { continue }
+        let at = if av == 0u32 { TY_ANY } else { av }
+        let bt = if bv == 0u32 { TY_ANY } else { bv }
+        let nv = at | bt
+        if nv != av { a[i] = nv; changed = true }
+    }
+    changed
+}
+
+fn state_after(mut a: Vec<u32>, b: Vec<u32>) -> bool {
+    let changed = false
+    for i in 0..a.len() {
+        if b[i] != 0u32 && a[i] != b[i] { a[i] = b[i]; changed = true }
+    }
+    changed
+}
+
+fn state_overwrite(mut a: Vec<u32>, b: Vec<u32>) -> bool {
+    let changed = false
+    for i in 0..a.len() {
+        if a[i] != 0u32 || b[i] != 0u32 {
+            let nv = if b[i] != 0u32 { b[i] } else { TY_ANY }
+            if a[i] != nv { a[i] = nv; changed = true }
+        }
+    }
+    changed
+}
+
+fn stmt_yields(c: C, i: u64, warp: bool, cur: u64) -> bool {
+    let s = c.ss[i]
+    match s.op {
+        .Repeat | .Forever | .While | .For => { !warp }
+        .Until => { !warp || s.c == 1u64 }
+        .Wait | .WaitUntil | .BroadcastWait | .Ask | .SoundWait | .SayFor | .Glide | .BackdropWait | .Edge | .SoundEffect | .Vol => { true }
+        .Call => {
+            if warp || cur == NONE { return false }
+            let callee = c.args[s.a]
+            eqr(c, c.ps[cur].code, c.ps[callee].code)
+        }
+        _ => { false }
+    }
+}
+
+fn analyze_loop(mut c: C, body: u64, cond: u64, has_cond: bool, mut state: Vec<u32>, mut exits: Vec<Vec<u32>>, loop_yields: bool, will_reeval: bool, warp: bool, cur: u64) {
+    if loop_yields {
+        let _ = state_clear(mut state)
+        if will_reeval && has_cond { let _ = expr_ty(mut c, cond, state) }
+        analyze_stack(mut c, body, mut state, mut exits, warp, cur)
+        return
+    }
+    let iterations: u64 = 0u64
+    while true {
+        iterations += 1u64
+        if iterations > 10000u64 {
+            let _ = state_clear(mut state)
+            if will_reeval && has_cond { let _ = expr_ty(mut c, cond, state) }
+            analyze_stack(mut c, body, mut state, mut exits, warp, cur)
+            return
+        }
+        let new_state = state.clone()
+        analyze_stack(mut c, body, mut new_state, mut exits, warp, cur)
+        let keep = state_or(mut state, new_state)
+        if will_reeval && has_cond { let _ = expr_ty(mut c, cond, state) }
+        if !keep { break }
+    }
+}
+
+fn analyze_stmt(mut c: C, i: u64, mut state: Vec<u32>, mut exits: Vec<Vec<u32>>, warp: bool, cur: u64) {
+    let s = c.ss[i]
+    match s.op {
+        .Set => {
+            let t = expr_ty(mut c, s.b, state)
+            let _ = state_set(mut state, s.a, t)
+        }
+        .Push => { let _ = expr_ty(mut c, s.b, state) }
+        .Replace | .Insert => {
+            let _ = expr_ty(mut c, s.b, state)
+            let _ = expr_ty(mut c, s.c, state)
+        }
+        .Del => { let _ = expr_ty(mut c, s.b, state) }
+        .DelAll => {}
+        .If => {
+            let _ = expr_ty(mut c, s.a, state)
+            let ts = state.clone()
+            analyze_stack(mut c, s.b, mut ts, mut exits, warp, cur)
+            analyze_stack(mut c, s.c, mut state, mut exits, warp, cur)
+            let _ = state_or(mut state, ts)
+        }
+        .Repeat => {
+            let _ = expr_ty(mut c, s.a, state)
+            analyze_loop(mut c, s.b, 0u64, false, mut state, mut exits, !warp, false, warp, cur)
+        }
+        .Forever => {
+            analyze_loop(mut c, s.b, 0u64, false, mut state, mut exits, !warp, true, warp, cur)
+        }
+        .While => {
+            let _ = expr_ty(mut c, s.a, state)
+            analyze_loop(mut c, s.b, s.a, true, mut state, mut exits, !warp, true, warp, cur)
+        }
+        .Until => {
+            let _ = expr_ty(mut c, s.a, state)
+            analyze_loop(mut c, s.b, s.a, true, mut state, mut exits, !warp || s.c == 1u64, true, warp, cur)
+        }
+        .For => {
+            let _ = expr_ty(mut c, s.b, state)
+            analyze_loop(mut c, s.c, s.b, true, mut state, mut exits, !warp, true, warp, cur)
+        }
+        .Glide => {
+            let _ = expr_ty(mut c, s.a, state)
+            let _ = expr_ty(mut c, s.b, state)
+            let _ = expr_ty(mut c, s.c, state)
+        }
+        .SayFor => {
+            let _ = expr_ty(mut c, s.a, state)
+            let _ = expr_ty(mut c, s.c, state)
+        }
+        .Effect | .EffectAdd | .PenParam | .PenParamAdd | .SoundEffect | .Layer => {
+            let _ = expr_ty(mut c, s.b, state)
+        }
+        .Wait | .WaitUntil | .Move | .Dir | .GotoMenu | .Towards | .Costume | .Backdrop | .BackdropWait | .Size | .SizeAdd | .Say | .Clone | .Broadcast | .BroadcastWait | .Ask | .PenSize | .PenSizeAdd | .PenColor | .Sound | .SoundWait | .Vol | .Monitor | .Return | .Edge => {
+            let _ = expr_ty(mut c, s.a, state)
+            if s.op == Sp.Return || s.op == Sp.StopThis { exits.push(state.clone()) }
+        }
+        .Goto => {
+            if s.a != NONE { let _ = expr_ty(mut c, s.a, state) }
+            if s.b != NONE { let _ = expr_ty(mut c, s.b, state) }
+        }
+        .Call => {
+            let k = s.a
+            let p = c.args[k]
+            for j in 0..c.ps[p].an {
+                let _ = expr_ty(mut c, c.args[k + 1u64 + j], state)
+            }
+            if c.pstat[p] != 2u8 {
+                let _ = state_clear(mut state)
+            } else if c.ps[p].y {
+                let end = c.endst[p].clone()
+                let _ = state_overwrite(mut state, end)
+            } else {
+                let end = c.endst[p].clone()
+                let _ = state_after(mut state, end)
+            }
+        }
+        .StopThis => { exits.push(state.clone()) }
+        _ => {}
+    }
+}
+
+fn analyze_stack(mut c: C, head: u64, mut state: Vec<u32>, mut exits: Vec<Vec<u32>>, warp: bool, cur: u64) {
+    let i = head
+    while i != 0u64 {
+        analyze_stmt(mut c, i, mut state, mut exits, warp, cur)
+        if stmt_yields(c, i, warp, cur) { let _ = state_clear(mut state) }
+        i = c.ss[i].nx
+    }
+}
+
+fn add_dep(mut out: Vec<u64>, p: u64) {
+    for j in 0..out.len() { if out[j] == p { return } }
+    out.push(p)
+}
+
+fn collect_deps(c: C, head: u64, mut out: Vec<u64>) {
+    let i = head
+    while i != 0u64 {
+        let s = c.ss[i]
+        match s.op {
+            .Call => { add_dep(mut out, c.args[s.a]) }
+            .If => {
+                collect_deps(c, s.b, mut out)
+                collect_deps(c, s.c, mut out)
+            }
+            .Repeat | .Until | .While | .Forever => { collect_deps(c, s.b, mut out) }
+            .For => { collect_deps(c, s.c, mut out) }
+            _ => {}
+        }
+        i = c.ss[i].nx
+    }
+}
+
+fn analyze_proc(mut c: C, p: u64) {
+    if c.pstat[p] != 0u8 { return }
+    c.pstat[p] = 1u8
+    let deps: Vec<u64> = []
+    collect_deps(c, c.ps[p].body, mut deps)
+    for d in deps { analyze_proc(mut c, d) }
+    let body = c.ps[p].body
+    let warp = c.ps[p].warp
+    let st = new_state(c)
+    let exits: Vec<Vec<u32>> = []
+    analyze_stack(mut c, body, mut st, mut exits, warp, p)
+    exits.push(st)
+    let end = exits[0].clone()
+    for j in 1..exits.len() {
+        let _ = state_or(mut end, exits[j])
+    }
+    c.endst[p] = end
+    c.pstat[p] = 2u8
+}
+
+fn index_types(mut c: C) {
+    c.tys = Vec.filled<u32>(c.ns.len(), TY_ANY)
+    c.pstat = Vec.filled<u8>(c.ps.len(), 0u8)
+    c.endst = []
+    for _ in 0..c.ps.len() {
+        let e: Vec<u32> = []
+        c.endst.push(e)
+    }
+    for p in 0..c.ps.len() { analyze_proc(mut c, p) }
+    for i in 0..c.scripts.len() {
+        let st = new_state(c)
+        let exits: Vec<Vec<u32>> = []
+        analyze_stack(mut c, c.scripts[i].body, mut st, mut exits, false, NONE)
+    }
 }
