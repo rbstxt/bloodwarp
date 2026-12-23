@@ -1,5 +1,5 @@
 // MPL-2.0. WebGL renderer behaviour ported from TurboWarp scratch-render.
-import {findCover, gridCover, gridSolid, moveBox} from './cover.js';
+import {findCover, proveSolid, gridCover, gridSolid, moveBox} from './cover.js';
 import {tightBounds} from './hull.js';
 import {ortho, Affine, computeDrawableAffine, moveDrawableAffine, aabbFromAffine, Bounds} from './math.js';
 import {EFFECT_NAMES, convertEffects, effectMask, tintColor, transformColor, transformPoint} from './effects.js';
@@ -745,10 +745,19 @@ class Renderer {
         const order = this.batchCount;
         for (let i = 0; i < parts.length; i += 4) this._addPart(state, parts, i, scaleX, scaleY, offsetX, offsetY);
         // One texel must stay inside the margin that the opaque parts keep.
-        if (large && costume.cover && this.batchCount > order && state.fx[6] === 1 && (mask & 28) === 0 && costume.cover.solid.length &&
+        if (large && costume.cover && this.batchCount > order && state.fx[6] === 1 && (mask & 28) === 0 && this._hides(costume) &&
             (costume.type === 'bitmap' || Math.max(variant.uw * variant.textureWidth, variant.vh * variant.textureHeight) >= 250)) {
             this._addSolid(state, (mask & 2) !== 0 ? this._solidParts(state, costume) : costume.cover.solid, order, scaleX, scaleY, offsetX, offsetY);
         }
+    }
+
+    _hides (costume) {
+        const {cover} = costume;
+        if (cover.unproven && ++cover.wanted > 8 && this.examined < 2) {
+            this.examined++;
+            proveSolid(costume);
+        }
+        return cover.solid.length > 0;
     }
 
     _selectProgram (features) {

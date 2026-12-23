@@ -89,6 +89,8 @@ Costume metrics table (address `rt_metrics(count)`, written by the host once cos
 - Pen: `rt_pen_clear()`, `rt_pen_down(T)`, `rt_pen_up(T)`, `rt_pen_size(T,f64)`, `rt_pen_size_change`, `rt_pen_color(T,v)`, `rt_pen_param(T,i32 0 color 1 saturation 2 brightness 3 transparency,f64)`, `rt_pen_param_change`, `rt_pen_stamp(T)`. Moving with the pen down emits a line, as TurboWarp's pen extension does.
 - Costume names for `rt_costume(T,v)`: `rt_costume_names(base i32, count i32, ptr to count values)`, called by the host per sprite.
 - GC: `rt_root_add(ptr,bytes)`, `rt_root_remove(ptr)`: 8-aligned ranges of words that may hold values. `rt_list_root(l)`, `rt_list_unroot(l)`. `rt_gc_maybe()` is called by the host between frames only; it may move strings and must update every rooted word.
+- Lists may start some way into their block (gap in the upper flag bits), so removing from the front does not move the rest.
+- Strings neither move nor change between collections. Tables keyed by address (number spellings, short joins, costume names) rely on this and are emptied by every collection.
 
 All of these are callable from JS and from generated code. They must not trap on any input.
 
@@ -137,7 +139,9 @@ A port of `sequencer.js` `stepThreads` + `runtime.js` `_step`/`startHats` for co
 
 - Costumes become textures when first drawn. Small ones share 1024x1024 pages. Large SVGs are rasterized only where `cover.js` found something to see.
 - Textures have a budget (512 MB, or 256 MB on small devices). What was drawn longest ago is deleted and made again when needed. Nothing used in the current pass is deleted.
-- Sprites and stamps are instances; one draw reads up to 16 textures. There are two programs, with and without the costly effects.
+- Sprites and stamps are instances; one draw reads up to 16 textures. Each mix of effects gets its own shader program, compiled in the background; until it is ready the program with every effect is used. Costumes of a single color take color effects as a tint computed once on the CPU.
+- When pictures cover the stage more than three times over, their opaque parts are first written to the depth buffer, so nothing is painted where it would be hidden. A part counts as opaque only after a second look half a pixel further (`proveSolid`), because seams between shapes can hide between two pixels.
+- Between loading and the green flag, idle time goes to the slow work (`prepareNext`): examining large drawings, and all page-sized versions of drawings that contain a photo.
 - Fully transparent stamps are skipped, and large ones are painted in pieces that leave out empty areas. Both must leave the picture unchanged.
 - A frame is drawn only when something changed: a target's `dirty`, a pen command, `requestRedraw`, or `renderer.stale`.
 - The player skips a step while the GPU has two frames left to finish, so the displayed FPS is what was really drawn.
@@ -149,3 +153,5 @@ A port of `sequencer.js` `stepThreads` + `runtime.js` `_step`/`startHats` for co
 ## Building
 
 Blood 0.0.19 (`~/.blood/bin/blood`), a wasm-capable clang in `BLOOD_CC` and `wasm-ld` on PATH. `sh build.sh` builds every wasm into `dist/`.
+
+`tools/rtcc` stands in for clang when building the runtime. Blood saves and restores its arena around every exported function; the runtime never uses the arena and is called a million times a frame, so those wrappers are replaced by plain calls. The build fails if runtime code ever touches the arena.

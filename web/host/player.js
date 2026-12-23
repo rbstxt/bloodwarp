@@ -108,6 +108,21 @@ export class Player {
         this.fitStage();
         this.setInterpolation(!!config.interpolation);
         this.startLoop();
+        this.prepareCostumes();
+    }
+
+    // Large drawings take long to examine, which would hold up the frame that first shows them.
+    prepareCostumes () {
+        if (typeof requestIdleCallback !== 'function') return;
+        const {runtime, renderer: {costumes}} = this;
+        this.started = false;
+        const some = deadline => {
+            if (this.runtime !== runtime || this.started) return;
+            let more = true;
+            while (more && deadline.timeRemaining() > 5) more = costumes.prepareNext();
+            if (more) requestIdleCallback(some);
+        };
+        requestIdleCallback(some);
     }
 
     // Draw at the size shown on screen, so vector costumes stay sharp.
@@ -321,6 +336,7 @@ export function setupPage () {
     const flag = () => {
         if (!player.runtime) return;
         cover.hidden = true;
+        player.started = true;
         player.runtime.greenFlag();
     };
     $('[data-flag]').addEventListener('click', flag);

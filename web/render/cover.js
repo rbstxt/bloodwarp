@@ -62,6 +62,8 @@ const onlyColor = (data, strongest) => {
     return [r / 255, g / 255, b / 255];
 };
 
+const solidRects = opaque => (opaque.includes(1) ? mergeCells(opaque.slice(), CELLS, [0, 0, 1, 1], INNER).rects : NOTHING);
+
 /** Rectangles as [left, top, right, bottom] flattened, in 0 to 1 of the costume's texture. */
 export const findCover = costume => {
     const {width, height, type, source} = costume;
@@ -109,15 +111,6 @@ export const findCover = costume => {
     if (strongest >>> 24 === 255 && w >= CELLS && h >= CELLS) {
         opaque.fill(1);
         clearHoles(opaque, data, w, h);
-        if (type !== 'bitmap' && opaque.includes(1)) {
-            // Where two shapes meet there is a faint line, but not if it falls between two pixels.
-            // Half a pixel further it shows.
-            context.setTransform(1, 0, 0, 1, 0, 0);
-            context.clearRect(0, 0, w, h);
-            context.setTransform(scale, 0, 0, scale, 0.5, 0.5);
-            context.drawImage(source, 0, 0);
-            clearHoles(opaque, new Uint32Array(context.getImageData(0, 0, w, h).data.buffer), w, h);
-        }
     }
     if (right < 0) return {box: [], cells: [], filled, color: null, opaque: null, solid: NOTHING};
     const kept = filled.slice();
@@ -128,7 +121,28 @@ export const findCover = costume => {
 
     const {rects: cells, area} = mergeCells(filled, CELLS, [0, 0, 1, 1], box);
     const worth = cells.length <= MOST * 4 && area < (box[2] - box[0]) * (box[3] - box[1]) * 0.8;
-    return {box, cells: worth ? cells : box, filled: kept, color, opaque, solid: opaque.includes(1) ? mergeCells(opaque.slice(), CELLS, [0, 0, 1, 1], INNER).rects : NOTHING};
+    const cover = {box, cells: worth ? cells : box, filled: kept, color, opaque, solid: NOTHING, wanted: 0};
+    if (type === 'bitmap') cover.solid = solidRects(opaque);
+    else cover.unproven = opaque.includes(1);
+    return cover;
+};
+
+/**
+ * Finishes `solid` for a drawing made of shapes. Where two shapes meet there is a faint line, but not
+ * if it falls between two pixels; half a pixel further it shows. That takes drawing it once more, so
+ * it is done only for costumes that keep covering others.
+ */
+export const proveSolid = costume => {
+    const {width, height, source, cover} = costume, scale = SIZE / Math.max(width, height);
+    const w = Math.max(1, Math.floor(width * scale)), h = Math.max(1, Math.floor(height * scale));
+    canvas.width = w;
+    canvas.height = h;
+    const context = canvas.getContext('2d', {willReadFrequently: true});
+    context.setTransform(scale, 0, 0, scale, 0.5, 0.5);
+    context.drawImage(source, 0, 0);
+    clearHoles(cover.opaque, new Uint32Array(context.getImageData(0, 0, w, h).data.buffer), w, h);
+    cover.solid = solidRects(cover.opaque);
+    cover.unproven = false;
 };
 
 /**

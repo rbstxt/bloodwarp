@@ -175,6 +175,7 @@ export class CostumeStore {
         this.holders = new Set();
         this.bytes = 0;
         this.time = 0;
+        this.prepared = 0;
         this.canvas = document.createElement('canvas');
     }
 
@@ -293,6 +294,7 @@ export class CostumeStore {
             pixelWidth: width,
             pixelHeight: height,
             source: new Image(),
+            photo: svgText.includes('<image'),
             imageLoaded: false,
             variants: new Map(),
             silhouette: null,
@@ -330,6 +332,35 @@ export class CostumeStore {
         if (!box.length) return [0, 0, width, height, 1, 1];
         const left = Math.floor(box[0] * width), top = Math.floor(box[1] * height);
         return [left, top, width, height, Math.ceil(box[2] * width) - left, Math.ceil(box[3] * height) - top];
+    }
+
+    // Does one more piece of slow work ahead of its first use. False when none is left.
+    prepareNext () {
+        while (this.prepared < this.costumes.length) {
+            const costume = this.costumes[this.prepared];
+            // A photo inside a drawing is decoded again for every size.
+            const level = costume && costume.photo && costume.imageLoaded && this.bytes < TEXTURE_BUDGET / 4 ? this._nextShared(costume) : 0;
+            if (level) {
+                this.variantFor(costume, 100 * level, 100 * level);
+                return true;
+            }
+            this.prepared++;
+            if (!costume || costume.type === 'bitmap' || costume.cover || !costume.imageLoaded) continue;
+            if (costume.width * costume.height < 50000 || costume.source.naturalWidth <= 0 || costume.source.naturalHeight <= 0) continue;
+            costume.cover = findCover(costume);
+            return true;
+        }
+        return false;
+    }
+
+    // The largest size that fits a shared page and is not made yet, down to 1/32, or 0.
+    _nextShared (costume) {
+        const most = Math.max(costume.width, costume.height);
+        for (let scale = costume.maxTextureScale; scale >= 1 / 32; scale /= 2) {
+            const level = Math.log2(scale) + INDEX_OFFSET;
+            if (most * scale <= SHARED_SIZE && !costume.variants.has(level) && !(costume.emptyMips && costume.emptyMips.has(level))) return scale;
+        }
+        return 0;
     }
 
     variantFor (costume, scaleX = 100, scaleY = 100) {
@@ -390,5 +421,6 @@ export class CostumeStore {
         this.atlas.pages.length = 0;
         this.bytes = 0;
         this.costumes = [];
+        this.prepared = 0;
     }
 }
