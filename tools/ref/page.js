@@ -4,7 +4,7 @@ const ScratchStorage = SS.ScratchStorage ?? SS.default?.ScratchStorage ?? SS.def
 // 計測台。フレームは自前で1つずつ進め、CPU時間とGPU完了までの時間を別々に取る。
 const realNow = performance.now.bind(performance), realDate = Date.now.bind(Date);
 window.ref = {
-  sounds: [],
+  sounds: [], timers: [],
   async load (id, { virtual = false, seed = 1 } = {}) {
     if (virtual) { 
       let s = seed, calls = 0; this.reseed = () => { s = seed; };
@@ -12,6 +12,9 @@ window.ref = {
       // The clock stands still inside a pass (engines read it a different number of times) and moves 1 ms per scheduler pass.
       this.tick = () => { this.t += 1; calls = 0; };
       const q = () => ++calls > 100000 ? (this.t += 1 / 128) : this.t;
+      // Blocks such as "say for 2 seconds" wait with setTimeout: by the virtual clock too.
+      const wait = window.setTimeout.bind(window);
+      window.setTimeout = (f, ms, ...rest) => this.stepping && ms > 0 ? -this.timers.push({ f: () => f(...rest), end: this.t + ms }) : wait(f, ms, ...rest);
       performance.now = q; Date.now = () => Math.floor(1.7e12 + q()); }
     const canvas = document.querySelector('canvas'); const vm = this.vm = new VM(); const storage = new ScratchStorage();
     storage.addWebStore([storage.AssetType.ImageVector, storage.AssetType.ImageBitmap, storage.AssetType.Sound], a => `${location.origin}/corpus/${id}/assets/${a.assetId}.${a.dataFormat}`);
@@ -26,7 +29,7 @@ window.ref = {
   // n フレーム進める。フレームの間にPromiseの続きを走らせる（ブロックの待ちが解けるように）。gpu=true なら毎フレームreadPixelsで完了を待つ
   async step (n, { gpu = false, budget = 20000 } = {}) {
     const rt = this.vm.runtime, gl = this.render.gl, px = new Uint8Array(4), cpu = [], total = [], start = realNow();
-    for (let i = 0; i < n; i++) { if (this.t) this.t = Math.floor(this.t / 1000 * 29.7 + 1.0001) * 1000 / 29.7; if (this.sounds.length) await this.endSounds(); const a = realNow(); rt._step(); const b = realNow(); cpu.push(b - a); if (gpu) { gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); total.push(realNow() - a); } if (b - start > budget) break; await null; }
+    for (let i = 0; i < n; i++) { if (this.t) this.t = Math.floor(this.t / 1000 * 29.7 + 1.0001) * 1000 / 29.7; if (this.sounds.length) await this.endSounds(); if (this.timers.length) await this.ringTimers(); const a = realNow(); this.stepping = true; rt._step(); this.stepping = false; const b = realNow(); cpu.push(b - a); if (gpu) { gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); total.push(realNow() - a); } if (b - start > budget) break; await null; }
     return { cpu, total, threads: rt.threads.length };
   },
   async between (times, { shots = false } = {}) {
@@ -41,6 +44,12 @@ window.ref = {
       if (shots) out.push(this.render.canvas.toDataURL('image/png')); else gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
     }
     return { step, draws, shots: out };
+  },
+  async ringTimers () {
+    const over = this.timers.filter(t => t.end <= this.t); if (!over.length) return;
+    this.timers = this.timers.filter(t => t.end > this.t);
+    for (const { f } of over) f();
+    for (let i = 0; i < 8; i++) await null;
   },
   async endSounds () {
     const over = this.sounds.filter(s => s.end <= this.t); if (!over.length) return;

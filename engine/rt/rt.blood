@@ -2867,7 +2867,8 @@ pub fn rt_size(t32: u32, size: f64) {
     provide { std.Unsafe, Heap } {
         if t32 == 0u32 || rd32(t32.to_u64() + 124u64) != 0u32 { return }
         let t: u64 = t32.to_u64()
-        let out: f64 = size
+        // Without fencing only a negative size is refused.
+        let out: f64 = std.num.max(0.0, size / 100.0) * 100.0
         let m: u64 = target_metrics_entry(t)
         if m != 0u64 && rd32(IO + 48u64) != 0u32 {
             let w: f64 = rdf64(m)

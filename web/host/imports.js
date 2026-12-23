@@ -7,6 +7,7 @@ const wrapClamp = (n, min, max) => {
 const TEXT = -6n; // the top 16 bits of a text, 0xFFFA, as the signed number wasm passes
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
+const KEY_NAMES = new Set(['any', 'space', 'left arrow', 'up arrow', 'right arrow', 'down arrow', 'enter', 'backspace', 'delete', 'shift', 'caps lock', 'scroll lock', 'control', 'escape', 'insert', 'home', 'end', 'page up', 'page down']);
 const keyArgToScratch = value => {
     if (typeof value === 'number') {
         if (value >= 48 && value <= 90) return String.fromCharCode(value);
@@ -19,8 +20,7 @@ const keyArgToScratch = value => {
         }
     }
     value = String(value);
-    const specials = new Set(['space', 'left arrow', 'up arrow', 'right arrow', 'down arrow', 'enter', 'backspace', 'delete', 'shift', 'caps lock', 'scroll lock', 'control', 'escape', 'insert', 'home', 'end', 'page up', 'page down']);
-    if (value.length > 1 && specials.has(value)) return value;
+    if (value.length > 1 && KEY_NAMES.has(value)) return value;
     if (value.length > 1) value = value[0];
     if (value === ' ') return 'space';
     if (value === '\r') return 'enter';

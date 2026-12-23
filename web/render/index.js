@@ -10,6 +10,7 @@ import {createProgram, spriteSources, uniformLocations, createTexture, setTextur
 
 const FLOATS_PER_LINE = 10;
 const LINE_CAP_FLOATS = 65536;
+const MOST_LINES = 100000;
 const INSTANCE_STRIDE = 36;
 const INSTANCE_CAPACITY = 8192;
 const BG = [1, 1, 1, 1];
@@ -680,7 +681,8 @@ class Renderer {
                 break;
             }
         }
-        if (hasLines) this._uploadLines(v, linesPtr, v.u32[(ci + 1)]);
+        const lineCount = v.u32[(ci + 1)], many = lineCount > MOST_LINES;
+        if (hasLines && !many) this._uploadLines(v, linesPtr, lineCount);
         for (let r = 0; r < runCount; r++) {
             const ri = (runsPtr + r * 12) >> 2;
             const kind = v.u32[ri];
@@ -688,7 +690,14 @@ class Renderer {
             const count = v.u32[ri + 2];
             if (!count) continue;
             this.penEmpty = false;
-            if (kind === 0) this._drawLines(first, count);
+            if (kind === 0 && many) {
+                // A project can draw millions in one frame, more than fits in one buffer.
+                for (let at = first, end = first + count; at < end; at += MOST_LINES) {
+                    const part = Math.min(MOST_LINES, end - at);
+                    this._uploadLines(v, linesPtr + (at * FLOATS_PER_LINE * 4), part);
+                    this._drawLines(0, part);
+                }
+            } else if (kind === 0) this._drawLines(first, count);
             else this._drawStamps(v, stampsPtr, first, count);
         }
         // Depth is only of use within one run of stamps: spare the GPU keeping it.

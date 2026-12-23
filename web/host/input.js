@@ -111,14 +111,8 @@ export class Input {
         this.runtime.values.u8[this.io() + 128] = this.keys.size ? 1 : 0;
     }
 
-    isKeyDown (scratch) {
-        if (scratch === 'any') return this.keys.size > 0;
-        scratch = String(scratch);
-        if (scratch.length > 1 && SPECIAL_KEY_INDEX[scratch] === undefined) scratch = scratch[0];
-        if (scratch === ' ') scratch = 'space';
-        if (scratch.length === 1) scratch = scratch.toUpperCase();
-        return this.keys.has(scratch);
-    }
+    // `scratch` is a name as keyArgToScratch gives it.
+    isKeyDown (scratch) { return scratch === 'any' ? this.keys.size > 0 : this.keys.has(scratch); }
 
     clearKeys () {
         for (const key of [...this.keys]) {

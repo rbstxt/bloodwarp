@@ -40,7 +40,7 @@ async function runCase(name) {
   try {
     const { page: opened, info, errors: pageErrors } = await openProject(br, s, engine, '../tests/projects/' + name, { virtual: true, seed });
     page = opened;
-    await page.evaluate(() => ref.flag());
+    await page.evaluate(keys => { ref.flag(); for (const key of keys) ref.key(key, true); }, meta.keys ?? []);
     const stepped = await page.evaluate(([n]) => ref.step(n, { gpu: false, budget: 20000 }), [frames]);
     const state = await page.evaluate(looks => ref.state(looks), !!meta.looks);
     const errors = [...pageErrors, ...await page.evaluate(() => ref.errors ?? [])];

@@ -24,6 +24,7 @@ functionStopVariants();
 functionStopAll();
 functionEmptyPicture();
 functionEffectLimits();
+functionKeyNames();
 function functionProceduresControl() {
   const b = new ProjectBuilder('procedures_control');
   const rec = (name, value) => b.setVar(name, value);
@@ -396,4 +397,16 @@ function functionEffectLimits() {
   const set = (effect, n) => b.stmt('looks_seteffectto', { VALUE: num(n) }, { EFFECT: [effect, null] });
   b.flag([change('GHOST', -50), change('GHOST', 30), set('BRIGHTNESS', 300), change('BRIGHTNESS', -50), change('COLOR', 500), change('FISHEYE', -500), set('WHIRL', 900), set('PIXELATE', -300), change('MOSAIC', 300)]);
   finish('effect_limits', b, { frames: 3, looks: true });
+}
+
+// Key names that are only known while the project runs.
+function functionKeyNames() {
+  const b = new ProjectBuilder('key_names'), out = [];
+  b.variable('k', 0);
+  for (const k of ['space', 'any', 'ANY', 'b', 'B', 'bat', 'a', 's', 'shift', 'up arrow', 'left arrow', 'enter', ' ', '', '5', '4']) {
+    b.variable('out:' + k, 0);
+    out.push(b.setVar('k', str(k)), b.setVar('out:' + k, b.expr('sensing_keypressed', { KEY_OPTION: b.variableExpr('k') })));
+  }
+  b.flag(out);
+  finish('key_names', b, { frames: 3, keys: [' ', 'b', 'ArrowUp', '5'] });
 }
