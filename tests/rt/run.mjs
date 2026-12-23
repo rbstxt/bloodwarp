@@ -636,7 +636,7 @@ section('targets motion costumes', () => {
     const radians = (90 - dir) * Math.PI / 180;
     const mx = x0 + steps * Math.cos(radians), my = y0 + steps * Math.sin(radians);
     const [fx, fy] = fenceOracle(model, mx, my);
-    rt.e.rt_move(T, steps);
+    rt.e.rt_move(T, steps, Math.cos(radians), Math.sin(radians));
     check(closeish(rt.f64v[T / 8], fx) && closeish(rt.f64v[(T + 8) / 8], fy), 'move', `case ${i} got ${rt.f64v[T / 8]},${rt.f64v[(T + 8) / 8]} want ${fx},${fy}`);
   }
 

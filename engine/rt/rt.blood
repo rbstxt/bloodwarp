@@ -2501,13 +2501,13 @@ pub fn rt_set_y(t32: u32, y: f64) {
     }
 }
 
+/// cos と sin は向きのもの。ホストの Math と最後の桁まで揃うよう、呼ぶ側が渡す。
 @export("rt_move")
-pub fn rt_move(t32: u32, steps: f64) {
+pub fn rt_move(t32: u32, steps: f64, cos: f64, sin: f64) {
     provide { std.Unsafe, Heap } {
         if t32 == 0u32 { return }
         let t: u64 = t32.to_u64()
-        let radians: f64 = (90.0 - rdf64(t + 16u64)) * std.f64.PI / 180.0
-        target_goto_inner(t, rdf64(t) + steps * std.f64.cos(radians), rdf64(t + 8u64) + steps * std.f64.sin(radians))
+        target_goto_inner(t, rdf64(t) + steps * cos, rdf64(t + 8u64) + steps * sin)
     }
 }
 
@@ -3136,7 +3136,7 @@ pub fn root(flag: u32) -> u32 {
         rt_effects_clear(0u32)
         rt_show(0u32, 1u32)
         rt_rotation_style(0u32, 0u32)
-        rt_move(0u32, 0.0)
+        rt_move(0u32, 0.0, 1.0, 0.0)
         rt_bounce(0u32)
         rt_pen_clear()
         rt_pen_down(0u32)

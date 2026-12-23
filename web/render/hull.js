@@ -55,15 +55,23 @@ const hullFor = (silhouette, state) => {
     return points;
 };
 
-/** Writes the bounds scratch-render's getBounds would return into out. */
-export const tightBounds = (state, silhouette, out) => {
+/**
+ * Writes the bounds scratch-render's getBounds would return into out, or with `slice` those of the
+ * points at most that far below the highest.
+ */
+export const tightBounds = (state, silhouette, out, slice = 0) => {
     const points = state.visible && silhouette && state.costume.width && state.costume.height ? hullFor(silhouette, state) : null;
     if (!points || !points.length) return out.copy(state.bounds);
     const {m0, m1, m4, m5, m12, m13} = state.affine;
-    let left = Infinity, right = -Infinity, top = -Infinity, bottom = Infinity;
+    let left = Infinity, right = -Infinity, top = -Infinity, bottom = Infinity, lowest = -Infinity;
+    if (slice) {
+        for (let i = 0; i < points.length; i += 2) lowest = Math.max(lowest, Math.fround((points[i] * m1) + (points[i + 1] * m5) + m13));
+        lowest -= slice;
+    }
     for (let i = 0; i < points.length; i += 2) {
         const px = points[i], py = points[i + 1];
         const x = Math.fround((px * m0) + (py * m4) + m12), y = Math.fround((px * m1) + (py * m5) + m13);
+        if (slice && y <= lowest) continue;
         if (x < left) left = x;
         if (x > right) right = x;
         if (y > top) top = y;

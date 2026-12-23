@@ -307,6 +307,19 @@ fn nums(mut c: C, f: u64, x: u64) {
     c.call_(f)
 }
 
+/// 向きから求めた進む角度の cos か sin。scratch-vm と同じ式で、同じ Math を呼ぶ
+fn heading(mut c: C, f: u64) {
+    c.f64(90.0)
+    c.get_(0)
+    c.mem(F64LD, 16)
+    c.b(0xA1)
+    c.f64(3.141592653589793)
+    c.b(0xA2)
+    c.f64(180.0)
+    c.b(0xA3)
+    c.call_(f)
+}
+
 fn valued(mut c: C, f: u64, x: u64) {
     c.get_(0)
     val(mut c, x)
@@ -460,7 +473,13 @@ fn one_stmt(mut c: C, i: u64) {
             axis(mut c, 8, s.b, s.c)
             c.call_(RT_GOTO)
         }
-        .Move => nums(mut c, RT_MOVE, s.a),
+        .Move => {
+            c.get_(0)
+            numx(mut c, s.a)
+            heading(mut c, H_COS)
+            heading(mut c, H_SIN)
+            c.call_(RT_MOVE)
+        }
         .Dir => nums(mut c, RT_DIR, s.a),
         .Bounce => self_only(mut c, RT_BOUNCE),
         .RotStyle => {

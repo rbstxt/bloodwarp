@@ -335,7 +335,7 @@ export class HostRuntime {
         object = String(object);
         if (object === '_mouse_') {
             if (!this.renderer.touchingPoint) return false;
-            return !!this.renderer.touchingPoint(this.memory, target.ptr, this.input.mouseX, this.input.mouseY);
+            return !!this.renderer.touchingPoint(this.memory, target.ptr, this.input.pointerX, this.input.pointerY);
         }
         if (object === '_edge_') {
             if (this.renderer.touchingEdge) return this.renderer.touchingEdge(this.memory, target.ptr);

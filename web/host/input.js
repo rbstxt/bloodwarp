@@ -67,8 +67,10 @@ export class Input {
         this.runtime = runtime;
         this.keys = new Set();
         this.lastKeyPressed = '';
-        this.clientX = 0;
-        this.clientY = 0;
+        // The stage pixel under the pointer, which may lie off the stage. scratch-vm leaves an unmoved
+        // pointer in the top left corner here, though the mouse x and y blocks report 0.
+        this.pointerX = -runtime.stageWidth / 2;
+        this.pointerY = runtime.stageHeight / 2;
         this.scratchXRaw = 0;
         this.scratchYRaw = 0;
         this.isDown = false;
@@ -128,8 +130,8 @@ export class Input {
 
     mouseCanvas (x, y, isDown, canvasWidth = this.runtime.stageWidth, canvasHeight = this.runtime.stageHeight, extra = {}) {
         const rt = this.runtime;
-        this.clientX = x;
-        this.clientY = y;
+        this.pointerX = Math.floor(rt.stageWidth * ((x / canvasWidth) - 0.5));
+        this.pointerY = Math.ceil(rt.stageHeight * (0.5 - (y / canvasHeight)));
         this.scratchXRaw = clamp(rt.stageWidth * ((x / canvasWidth) - 0.5), -rt.stageWidth / 2, rt.stageWidth / 2);
         this.scratchYRaw = clamp(-rt.stageHeight * ((y / canvasHeight) - 0.5), -rt.stageHeight / 2, rt.stageHeight / 2);
         this.writeMouse();
@@ -186,7 +188,7 @@ export class Input {
         // Renderer target arrays are back-to-front everywhere in the host contract;
         // pick walks them in reverse and returns an index into this same array.
         const ptrs = rt.targetPointersBackToFront();
-        const index = rt.renderer.pick(rt.memory, this.scratchXRaw, this.scratchYRaw, ptrs) | 0;
+        const index = rt.renderer.pick(rt.memory, this.pointerX, this.pointerY, ptrs) | 0;
         return rt.targetByPtr.get(ptrs[index]) || rt.getTargetForStage();
     }
 }

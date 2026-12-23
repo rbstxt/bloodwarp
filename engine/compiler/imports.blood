@@ -141,7 +141,7 @@ pub fn import_table() -> Vec<str> {
         "rt_effects_clear:i>",
         "rt_show:ii>",
         "rt_rotation_style:ii>",
-        "rt_move:if>",
+        "rt_move:ifff>",
         "rt_bounce:i>",
         "rt_pen_clear:>",
         "rt_pen_down:i>",

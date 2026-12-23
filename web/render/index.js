@@ -1155,32 +1155,16 @@ class Renderer {
 
     _drawBubbles (v, targetPtrs, fbScaleX, fbScaleY) {
         if (!this.bubbles.bubbles.size) return;
-        const state = this._bubbleTargetState || (this._bubbleTargetState = this._newTargetState());
+        const bounds = this._bubbleBounds ||= new Bounds();
         for (const ptr of targetPtrs) {
             if (!this.bubbles.bubbles.has(ptr)) continue;
-            this._targetState(v, ptr, state);
+            const state = this._prepareQueryTarget(v, ptr);
             if (!state.visible) continue;
-            const costume = this.costumes.costumes[state.globalCostume];
-            const bounds = state.bounds;
-            if (costume) {
-                this._prepareCostumeState(state, costume, fbScaleX, fbScaleY);
-                // Bubble placement uses only the top 8 Scratch pixels of the target.
-                const a = state.affine;
-                const xs = [], ys = [];
-                for (const px of [-0.5, 0.5]) for (const py of [-0.5, 0.5]) {
-                    xs.push(a.transformX(px, py));
-                    ys.push(a.transformY(px, py));
-                }
-                const maxY = Math.max(...ys);
-                let left = Infinity, right = -Infinity, bottom = -Infinity;
-                for (let i = 0; i < 4; i++) {
-                    if (ys[i] > maxY - 8) {
-                        left = Math.min(left, xs[i]); right = Math.max(right, xs[i]); bottom = Math.max(bottom, ys[i]);
-                    }
-                }
-                bounds.left = left; bounds.right = right; bounds.bottom = bottom; bounds.top = maxY;
-            } else {
-                bounds.left = state.x; bounds.right = state.x; bounds.bottom = state.y; bounds.top = state.y;
+            // A bubble sits beside the top 8 pixels of the sprite's outline.
+            if (state.costume) tightBounds(state, state.silhouette, bounds, 8);
+            else {
+                bounds.left = bounds.right = state.x;
+                bounds.bottom = bounds.top = state.y;
             }
             const layout = this.bubbles.layout(ptr, bounds, this.stageWidth, this.stageHeight);
             if (!layout) continue;
