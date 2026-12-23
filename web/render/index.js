@@ -106,10 +106,14 @@ vec3 convertHSV2RGB(vec3 hsv) {
 #endif
 const vec2 kCenter = vec2(0.5, 0.5);
 vec4 skin(vec2 uv) {
+#ifdef SINGLE
+    return textureLod(u_skins[0], uv, 0.0);
+#else
     switch (int(v_texture.x)) {
 ${Array.from({length: 16}, (_, i) => `    case ${i}: return textureLod(u_skins[${i}], uv, 0.0);`).join('\n')}
     }
     return vec4(0.0);
+#endif
 }
 void main() {
     int mask = int(v_fx1.w);
@@ -175,14 +179,19 @@ void main() {
 }`;
 // Textures one draw can read from.
 const TEXTURE_SLOTS = 16;
+// Words of a target that decide its picture: x, y, direction, size, effects, costume, visible,
+// rotation style, costume base and count.
+const SEEN = [0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 27, 47, 48];
+const SEEN_WORDS = SEEN.length;
 const WHOLE = [0, 0, 1, 1];
 const MOVING_EFFECTS = 6; // fisheye, whirl
 const SCATTERING_EFFECTS = 24; // pixelate, mosaic: any part can show anywhere
 const COLOR_EFFECTS = 33; // color, brightness
 const TINT = 256;
-const FEATURES = ['COLOR', 'FISHEYE', 'WHIRL', 'PIXELATE', 'MOSAIC', 'BRIGHTNESS', 'LIMIT']; // the bits of effectMask, but the last
+const FEATURES = ['COLOR', 'FISHEYE', 'WHIRL', 'PIXELATE', 'MOSAIC', 'BRIGHTNESS', 'LIMIT', 'SINGLE']; // the bits of effectMask, but the last two
 const LIMIT = 64; // the effects can lead outside of what the texture holds of the costume
 const ALL_FEATURES = 127;
+const SINGLE = 128; // every picture of the draw comes from the same texture
 // Past this many changes of program in a frame, one program with everything is quicker.
 const MOST_SPLITS = 64;
 
@@ -354,7 +363,7 @@ class Renderer {
             return sampler;
         });
         this.parallelCompile = gl.getExtension('KHR_parallel_shader_compile');
-        this.instancePrograms = new Array(ALL_FEATURES + 1).fill(null);
+        this.instancePrograms = new Array(SINGLE * 2).fill(null);
         for (const features of [0, ALL_FEATURES]) this._finishProgram(features, this._startProgram(features));
         this.lineScaleData = new Float32Array(LINE_CAP_FLOATS);
     }
@@ -407,10 +416,10 @@ class Renderer {
 
     // The set of effects to draw with: the exact one once the browser has compiled it in the
     // background, and everything until then, so that a new effect never stops the movie.
-    _programFor (features) {
+    _programFor (features, otherwise = ALL_FEATURES) {
         const entry = this.instancePrograms[features];
         if (entry && entry.ready) return features;
-        if (!this.parallelCompile) return ALL_FEATURES;
+        if (!this.parallelCompile) return otherwise;
         if (!entry) this.instancePrograms[features] = {program: this._startProgram(features), ready: false};
         else if (entry.asked !== this.costumes.time) {
             entry.asked = this.costumes.time;
@@ -419,7 +428,7 @@ class Renderer {
                 return features;
             }
         }
-        return ALL_FEATURES;
+        return otherwise;
     }
 
     _spriteProgram (mode = 'default', effects = 0) {
@@ -452,7 +461,8 @@ class Renderer {
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         this.penSilhouette = new Silhouette();
         this.penPixels = new Uint8ClampedArray(this.penWidth * this.penHeight * 4);
-        this.penSilDirty = true;
+        this.penSilDirty = this.penEmpty = true;
+        this._lastPenLength = -1;
     }
 
     _copyOldPenTexture (oldTexture) {
@@ -493,8 +503,10 @@ class Renderer {
         if (!initial && oldTexture && (width !== this.penWidth || height !== this.penHeight)) {
             this.penTexture = null;
             this.penFramebuffer = null;
+            const empty = this.penEmpty;
             this._createPenLayer(width, height);
             this._copyOldPenTexture(oldTexture);
+            this.penEmpty = empty;
             this.gl.deleteTexture(oldTexture);
             this.gl.deleteFramebuffer(oldFramebuffer);
         } else if (initial) {
@@ -511,6 +523,7 @@ class Renderer {
         this.costumes.dispose();
         this.bubbles.dispose();
         this.costumes = new CostumeStore(this.gl);
+        this.costumes.lazy = !!this.lazy;
         this.bubbles = new BubbleStore(this.gl);
         this._queryStates.clear();
         this._candidates.length = 0;
@@ -571,7 +584,8 @@ class Renderer {
         const stampsPtr = v.u32[(ci + 3)];
         const runsPtr = v.u32[(ci + 6)];
         const runCount = v.u32[(ci + 7)];
-        if (!runCount && !v.i32[(ci + 9)]) return;
+        if (!this._penChanges(v, ci)) return;
+        this.penChanged = true;
         this.costumes.nextPass();
         const gl = this.gl;
         if (v.i32[(ci + 9)]) {
@@ -579,7 +593,7 @@ class Renderer {
             gl.viewport(0, 0, this.penWidth, this.penHeight);
             gl.clearColor(0, 0, 0, 0);
             gl.clear(gl.COLOR_BUFFER_BIT);
-            this.penSilDirty = true;
+            this.penSilDirty = this.penEmpty = true;
         } else {
             gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFramebuffer);
             gl.viewport(0, 0, this.penWidth, this.penHeight);
@@ -599,6 +613,7 @@ class Renderer {
             const first = v.u32[ri + 1];
             const count = v.u32[ri + 2];
             if (!count) continue;
+            this.penEmpty = false;
             if (kind === 0) this._drawLines(first, count);
             else this._drawStamps(v, stampsPtr, first, count);
         }
@@ -908,9 +923,10 @@ class Renderer {
 
     _drawSegment ({first, count, features, textures, filters}) {
         const gl = this.gl;
-        gl.useProgram(this.instancePrograms[features].program);
+        const chosen = textures.length === 1 ? this._programFor(features | SINGLE, features) : features;
+        gl.useProgram(this.instancePrograms[chosen].program);
         // A slot without a texture of its own still has to hold one that can be read.
-        for (let i = 0; i < TEXTURE_SLOTS; i++) {
+        for (let i = 0; i < (chosen & SINGLE ? 1 : TEXTURE_SLOTS); i++) {
             const texture = textures[i] || textures[0], filter = filters[textures[i] ? i : 0];
             if (this.boundSamplers[i] !== filter) {
                 gl.bindSampler(i, filter);
@@ -945,7 +961,11 @@ class Renderer {
             state.rotationStyle = v.f32[baseF + 5] | 0;
             for (let e = 0; e < 7; e++) state.rawEffects[e] = v.f32[baseF + 6 + e];
             this._prepareCostumeState(state, costume, q, q);
-            if (!state.variant) continue;
+            if (!state.variant) {
+                // Its image is still decoding: the same commands may give another picture.
+                if (costume.imageLoaded === false) this._lastPenLength = -1;
+                continue;
+            }
             const bounds = state.bounds;
             // Clamp in Scratch space, snap in device space, then return to Scratch space exactly like penStamp.
             bounds.clamp(-this.stageWidth / 2, this.stageWidth / 2, -this.stageHeight / 2, this.stageHeight / 2);
@@ -1012,14 +1032,80 @@ class Renderer {
         this.drawStats.drawCalls++;
     }
 
+    // Whether the waiting pen commands leave the pen layer other than it is. Projects that wipe and
+    // draw a whole scene each frame often draw the same one again.
+    _penChanges (v, ci) {
+        const {u32} = v, runs = u32[ci + 7];
+        if (!v.i32[ci + 9]) {
+            if (runs) this._lastPenLength = -1;
+            return runs !== 0;
+        }
+        if (!runs) {
+            this._lastPenLength = -1;
+            return !this.penEmpty;
+        }
+        const parts = [[u32[ci] >> 2, u32[ci + 1] * 10], [u32[ci + 3] >> 2, u32[ci + 4] * 16], [u32[ci + 6] >> 2, runs * 3]];
+        const total = parts[0][1] + parts[1][1] + parts[2][1];
+        let last = this._lastPen, same = this._lastPenLength === total;
+        if (!last || last.length < total) last = this._lastPen = new Uint32Array(total + (total >> 2));
+        let at = 0;
+        for (const [from, length] of parts) {
+            for (let i = 0; same && i < length; i++) same = last[at + i] === u32[from + i];
+            if (!same) last.set(u32.subarray(from, from + length), at);
+            at += length;
+        }
+        this._lastPenLength = total;
+        return !same;
+    }
+
+    // Whether every target looks as it did in the frame before. Scripts often set things to what they
+    // are already.
+    _unchanged (v, targetPtrs) {
+        const need = targetPtrs.length * SEEN_WORDS;
+        if (!this._seen || this._seen.length < need) {
+            this._seen = new Int32Array(need * 2);
+            this._seenLength = -1;
+        }
+        const seen = this._seen, i32 = v.i32;
+        let at = 0, same = true;
+        for (let i = 0; i < targetPtrs.length; i++) {
+            const ii = targetPtrs[i] >> 2;
+            if (!i32[ii + 25] && !i32[ii + 31]) continue; // hidden
+            for (let k = 0; k < SEEN.length; k++) {
+                const word = i32[ii + SEEN[k]];
+                if (seen[at] !== word) { seen[at] = word; same = false; }
+                at++;
+            }
+        }
+        if (at !== this._seenLength) { this._seenLength = at; same = false; }
+        return same;
+    }
+
+    /** Null if everything this frame shows can be drawn, else a promise for when it can. */
+    missingImages (memory, cmdPtr, targetPtrs) {
+        const {costumes, unready, lazy} = this.costumes;
+        if (!lazy || !unready.size) return null;
+        const v = this._memoryViews(memory), {i32, u32, f32} = v, ci = cmdPtr >> 2, wanted = new Set();
+        const want = costume => { if (costume && !costume.imageLoaded) wanted.add(costume); };
+        for (const ptr of targetPtrs) {
+            const ii = ptr >> 2;
+            if (i32[ii + 25] || i32[ii + 31]) want(costumes[i32[ii + 47] + i32[ii + 24]]);
+        }
+        for (let i = 0, at = u32[ci + 3] >> 2; i < u32[ci + 4]; i++, at += 16) want(costumes[Math.round(f32[at])]);
+        if (!wanted.size) return null;
+        return Promise.all([...wanted].map(costume => this.costumes.open(costume)));
+    }
+
     drawFrame (memory, cmdPtr, targetPtrs) {
-        this.stale = false;
         this.splits = this.examined = 0;
         this.costumes.nextPass();
         this.drawStats.drawCalls = 0;
         this.drawStats.stamps = 0;
         this.drawStats.lines = 0;
         this._consumePen(memory, cmdPtr);
+        // The browser keeps showing the last picture as long as nothing is drawn.
+        if (this._unchanged(this._memoryViews(memory), targetPtrs) && !this.stale && !this.penChanged) return;
+        this.stale = this.penChanged = false;
         const gl = this.gl;
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         gl.viewport(0, 0, this.canvas.width, this.canvas.height);
@@ -1032,18 +1118,18 @@ class Renderer {
         const states = this._targetStates || (this._targetStates = []);
         const placeX = 2 / this.stageWidth, placeY = 2 / this.stageHeight;
         // The pen layer lies just above the backdrop, whether or not the backdrop has anything to show.
-        let penDrawn = false;
+        let penShown = false;
         const drawPen = () => {
-            penDrawn = true;
+            penShown = true;
             this._flushInstances();
-            this._drawQuad(this.penTexture, this.stageWidth, this.stageHeight, this.stageWidth / 2, this.stageHeight / 2,
+            if (!this.penEmpty) this._drawQuad(this.penTexture, this.stageWidth, this.stageHeight, this.stageWidth / 2, this.stageHeight / 2,
                 0, 0, 100, 100, fbScaleX >= 1 && fbScaleY >= 1);
         };
         for (let i = 0; i < targetPtrs.length; i++) {
             const ptr = targetPtrs[i];
             const state = states[i] || (states[i] = this._newTargetState());
             this._targetState(v, ptr, state);
-            if (!state.isStage && !penDrawn) drawPen();
+            if (!state.isStage && !penShown) drawPen();
             const costume = this.costumes.costumes[state.globalCostume];
             if (!costume) continue;
             if (!state.visible && !state.isStage) continue;
@@ -1055,7 +1141,7 @@ class Renderer {
             }
             this._addInstance(state, placeX, placeY, 0, 0);
         }
-        if (penDrawn) this._flushInstances();
+        if (penShown) this._flushInstances();
         else drawPen();
         this._drawBubbles(v, targetPtrs, fbScaleX, fbScaleY);
         this.drawStats.totalDrawCalls += this.drawStats.drawCalls;
@@ -1210,7 +1296,7 @@ class Renderer {
     _querySilhouette (state, costume) {
         state.silhouette = this.costumes.silhouetteFor(costume, state.size, state.size);
         state.silhouetteScale = costume.largestMIPScale;
-        state.settled = costume.type === 'bitmap' || costume.imageLoaded;
+        state.settled = costume.imageLoaded;
     }
 
     _queryBounds (state) {

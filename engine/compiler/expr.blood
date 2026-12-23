@@ -869,6 +869,9 @@ fn wordy(c: C, i: u64) -> bool {
     !(y == 'n' || y == 'i' || y == 't' || y == 'f') || r.e - r.s > 8
 }
 
+/// いつも文字列の値。数値として読むとNaNでなく0になるので、数値だけの比較には回せない
+fn texty(o: Op) -> bool { o is .Str | .Join | .Letter | .Answer | .CosName | .BackName | .User }
+
 fn slow_op(o: Op) -> u64 { if o == Op.Eq { RT_EQ } else { if o == Op.Lt { RT_LT } else { RT_GT } } }
 
 /// 数字・空白・制御文字・符号・点でない1文字の文字列定数なら、小文字にしたその文字。でなければ0
@@ -924,7 +927,7 @@ fn compare(mut c: C, n: N) {
         free(mut c, TL, t)
         return
     }
-    let fast = !(a.op is .Str | .Join | .Letter | .Answer) && !(b.op is .Str | .Join | .Letter | .Answer)
+    let fast = !texty(a.op) && !texty(b.op)
     if !fast {
         val(mut c, n.a)
         val(mut c, n.b)

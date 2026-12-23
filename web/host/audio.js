@@ -98,7 +98,11 @@ export class HostAudio {
         this.sounds = new Map();
         this.players = new Set();
         this.bySpriteSound = new Map();
+        this.begun = headless ? Promise.resolve() : new Promise(resolve => { this.begin = resolve; });
     }
+
+    /** Opening the sound device can stop the page for half a second: called once all else is done. */
+    begin () {}
 
     ensureContext () {
         if (this.headless || !this.AudioContextClass) return null;
@@ -108,8 +112,9 @@ export class HostAudio {
     }
 
     async decodeBuffer (bytes, meta = {}) {
+        await this.begun;
         const ctx = this.ensureContext();
-        
+
         if (ctx) {
             try {
                 // Decoding takes the buffer away, so give it a copy.
@@ -136,15 +141,25 @@ export class HostAudio {
         return {duration: 0, headless: true};
     }
 
-    async loadSound (key, bytes, meta = {}) {
+    // `arriving` is a promise of the file. Until it is here and decoded the sound can already be
+    // played: it is silent and lasts as long as the project says.
+    async expectSound (key, arriving, meta = {}) {
+        const sound = {buffer: null, pending: true, duration: meta.sampleCount && meta.rate ? meta.sampleCount / meta.rate : 0, meta};
+        this.sounds.set(key, sound);
         try {
-            const buffer = await this.decodeBuffer(bytes, meta);
-            const duration = buffer.duration || (meta.sampleCount && meta.rate ? meta.sampleCount / meta.rate : 0);
-            this.sounds.set(key, {buffer, duration, meta});
+            const bytes = await arriving;
+            if (bytes) {
+                sound.buffer = await this.decodeBuffer(bytes, meta);
+                sound.duration = sound.buffer.duration || sound.duration;
+            }
         } catch (error) {
-            this.sounds.set(key, {buffer: null, duration: meta.sampleCount && meta.rate ? meta.sampleCount / meta.rate : 0, error});
+            sound.error = error;
         }
+        sound.pending = false;
+        for (const player of this.players) if (player.sound === sound && !player.source) this.startSource(player);
     }
+
+    loadSound (key, bytes, meta) { return this.expectSound(key, bytes, meta); }
 
     makePanGraph (ctx) {
         const input = ctx.createGain();
@@ -175,7 +190,7 @@ export class HostAudio {
     play (target, spriteIndex, soundIndex) {
         const key = `${spriteIndex}:${soundIndex}`;
         const sound = this.sounds.get(key);
-        if (!sound || !sound.buffer) return null;
+        if (!sound || (!sound.buffer && !sound.pending)) return null;
         const old = this.bySpriteSound.get(key);
         if (old) this.stopPlayer(old);
         const player = {
@@ -186,34 +201,38 @@ export class HostAudio {
             rate: 1
         };
         this.applyEffects(player);
-        const ctx = this.ensureContext();
-        if (ctx && !sound.buffer.headless) {
-            const source = ctx.createBufferSource();
-            const gain = ctx.createGain();
-            const pan = this.makePanGraph(ctx);
-            source.buffer = sound.buffer;
-            source.playbackRate.value = player.rate;
-            source.connect(gain);
-            gain.connect(pan.input);
-            pan.output.connect(ctx.destination);
-            player.source = source;
-            player.gain = gain;
-            player.panNodes = pan;
-            this.applyEffects(player);
-            source.onended = () => {
-                if (!player.stopped) player.done = true;
-                player.endedAt = this.now();
-            };
-            source.start();
-        } else {
-            const duration = sound.duration || sound.buffer.duration || 0;
-            player.timerEnd = this.now() + (duration * 1000 / Math.max(1e-9, player.rate));
-        }
+        player.startedAt = this.now();
+        if (!this.startSource(player)) player.timerEnd = this.now() + (sound.duration * 1000 / Math.max(1e-9, player.rate));
         player.finished = () => player.done || (!player.source && this.now() >= player.timerEnd);
         player.stop = () => this.stopPlayer(player);
         this.players.add(player);
         this.bySpriteSound.set(key, player);
         return player;
+    }
+
+    startSource (player) {
+        const {buffer} = player.sound, ctx = buffer && !buffer.headless && this.ensureContext();
+        if (!ctx) return false;
+        const late = Math.max(0, this.now() - player.startedAt) / 1000 * player.rate;
+        if (late > 0.02 && late >= buffer.duration) return false;
+        const source = ctx.createBufferSource();
+        const gain = ctx.createGain();
+        const pan = this.makePanGraph(ctx);
+        source.buffer = buffer;
+        source.playbackRate.value = player.rate;
+        source.connect(gain);
+        gain.connect(pan.input);
+        pan.output.connect(ctx.destination);
+        player.source = source;
+        player.gain = gain;
+        player.panNodes = pan;
+        this.applyEffects(player);
+        source.onended = () => {
+            if (!player.stopped) player.done = true;
+            player.endedAt = this.now();
+        };
+        source.start(0, late > 0.02 ? late : 0);
+        return true;
     }
 
     stopPlayer (player) {

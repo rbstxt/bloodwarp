@@ -2,6 +2,7 @@ import HostRuntime from './runtime.js';
 import createHostImports from './imports.js';
 import HostAudio from './audio.js';
 import {readSB3} from './zip.js';
+import {engine, openSource} from './net.js';
 
 const utf8 = new TextEncoder();
 const utf8decode = new TextDecoder();
@@ -18,18 +19,10 @@ function checkProject (bytes) {
     return project;
 }
 
-async function instantiateWasm (bytes, imports = {}) {
-    if (WebAssembly.instantiateStreaming && bytes instanceof Promise) {
-        try { return await WebAssembly.instantiateStreaming(bytes, imports); } catch (_) {}
-    }
-    bytes = await bytes;
-    const result = await WebAssembly.instantiate(bytes, imports);
-    return result.instance ? result : {instance: result, module: null};
-}
-
-function instanceExports (result) {
-    return result.instance ? result.instance.exports : result.exports;
-}
+const instantiateWasm = async (source, imports = {}) => {
+    const result = await WebAssembly.instantiate(await source, imports);
+    return (result.instance || result).exports;
+};
 
 function writeBytes (memory, ptr, bytes) {
     new Uint8Array(memory.buffer).set(bytes, ptr);
@@ -37,18 +30,6 @@ function writeBytes (memory, ptr, bytes) {
 
 function readBytes (memory, ptr, len) {
     return new Uint8Array(memory.buffer).slice(ptr, ptr + len);
-}
-
-function scanAssetNames (value, out = new Set()) {
-    if (Array.isArray(value)) {
-        for (const item of value) scanAssetNames(item, out);
-    } else if (value && typeof value === 'object') {
-        for (const [key, item] of Object.entries(value)) {
-            if (key === 'md5ext' && typeof item === 'string') out.add(item);
-            else scanAssetNames(item, out);
-        }
-    }
-    return out;
 }
 
 function bwcMemory (bwc) {
@@ -70,51 +51,6 @@ function decodeBwcResult (bwc, res) {
     };
 }
 
-// A project may have thousands of assets; browsers refuse that many requests at once.
-const MAX_FETCHES = 48;
-let fetching = 0;
-const fetchQueue = [];
-
-async function fetchBytes (url) {
-    if (fetching >= MAX_FETCHES) await new Promise(resolve => fetchQueue.push(resolve));
-    else fetching++;
-    try {
-        const response = await fetch(url);
-        if (!response.ok) {
-            const reason = (response.headers.get('content-type') || '').startsWith('text/plain') ? await response.text() : '';
-            throw new Error(reason || `${url}: HTTP ${response.status}`);
-        }
-        return new Uint8Array(await response.arrayBuffer());
-    } finally {
-        // Hand the slot straight to the next in line.
-        if (fetchQueue.length) fetchQueue.shift()();
-        else fetching--;
-    }
-}
-
-const once = get => {
-    const cache = new Map();
-    return name => {
-        if (!cache.has(name)) cache.set(name, get(name));
-        return cache.get(name);
-    };
-};
-
-// Projects saved on this machine, for tests and measurements.
-const savedSource = id => ({
-    project: async () => ({bytes: await fetchBytes(`/corpus/${encodeURIComponent(id)}/project.json`)}),
-    asset: name => fetchBytes(`/corpus/${encodeURIComponent(id)}/assets/${encodeURIComponent(name)}`)
-});
-
-const scratchSource = id => ({
-    project: async () => {
-        const {title, author, token} = JSON.parse(utf8decode.decode(await fetchBytes(`/api/project/${id}`)));
-        const bytes = await fetchBytes(`https://projects.scratch.mit.edu/${id}?token=${encodeURIComponent(token)}`);
-        return {bytes, title, author};
-    },
-    asset: name => fetchBytes(`https://assets.scratch.mit.edu/internalapi/asset/${encodeURIComponent(name)}/get/`)
-});
-
 function makeAssetFetcherSB3 (assets) {
     const cache = new Map();
     return name => {
@@ -131,12 +67,7 @@ export async function compileProject ({projectBytes, rtBytes, bwcBytes, renderer
     const timing = {fetch: 0, compile: 0, instantiate: 0, assets: 0};
     const now = env && env.perfNow ? env.perfNow : () => performance.now();
     let t0 = now();
-    const [rtResult, bwcResult] = await Promise.all([
-        instantiateWasm(rtBytes),
-        instantiateWasm(bwcBytes)
-    ]);
-    const rt = instanceExports(rtResult);
-    const bwc = instanceExports(bwcResult);
+    const [rt, bwc] = await Promise.all([instantiateWasm(rtBytes), instantiateWasm(bwcBytes)]);
     timing.instantiate += now() - t0;
 
     if (rt.rt_init) rt.rt_init();
@@ -181,11 +112,10 @@ export async function compileProject ({projectBytes, rtBytes, bwcBytes, renderer
     for (const [key, value] of Object.entries(rt)) rtImport[key] = value;
     if (renderer && renderer.touchBounds) rtImport.rt_bounce = ptr => runtime.bounce(runtime.targetFromPtr(ptr));
     Object.assign(rtImport, rtImportsExtra);
-    const projectResult = await instantiateWasm(output.wasm, {
+    runtime.projectExports = await instantiateWasm(output.wasm, {
         rt: rtImport,
         h: createHostImports(runtime)
     });
-    runtime.projectExports = instanceExports(projectResult);
     timing.instantiate += now() - t0;
     return {runtime, info, output, timing, base};
 }
@@ -202,7 +132,7 @@ export async function loadProjectData ({projectBytes, assetBytes, rtBytes, bwcBy
     for (const target of info.targets || []) costumeCount += (target.costumes || []).length;
     const metricsPtr = costumeCount ? rt.rt_metrics(costumeCount) >>> 0 : 0;
 
-    const jobs = [];
+    const jobs = [], sounds = [];
     let finished = 0;
     const missing = result.missing = [];
     // A project with a missing file still runs, as it does in Scratch.
@@ -256,37 +186,51 @@ export async function loadProjectData ({projectBytes, assetBytes, rtBytes, bwcBy
             })());
         }
 
-        const sounds = targetInfo.sounds || [];
+        const soundInfos = targetInfo.sounds || [];
         const targetIndex = (info.targets || []).indexOf(targetInfo);
-        for (let i = 0; i < sounds.length; i++) {
-            const sound = sounds[i];
-            if (audio) job((async () => {
-                const bytes = await asset(sound.md5ext);
-                if (bytes) await audio.loadSound(`${targetIndex}:${i}`, bytes, sound);
-            })());
+        for (let i = 0; i < soundInfos.length; i++) {
+            const sound = soundInfos[i];
+            if (audio) sounds.push(audio.expectSound(`${targetIndex}:${i}`, asset(sound.md5ext), sound));
         }
     }
     await Promise.all(jobs);
+    // A project can start before its sounds are here: they join in where they should be by then.
+    result.sounds = Promise.all(sounds);
+    if (audio && audio.headless) await result.sounds;
     runtime.readCostumeMetrics();
     if (monitors && monitors.install) monitors.install(info.monitors || []);
     timing.assets = now() - t0;
     return result;
 }
 
-const engine = options => Promise.all([
-    fetchBytes(options.rtUrl || '/dist/rt.wasm'),
-    fetchBytes(options.bwcUrl || '/dist/bwc.wasm')
-]);
+// Blocks that look at the pictures themselves, which must then all be ready before the start.
+const LOOKS = /"(?:sensing_touchingobject|sensing_touchingcolor|sensing_coloristouchingcolor|motion_ifonedgebounce)"/;
+const looksAtPictures = bytes => bytes.length > 0x4000000 || LOOKS.test(new TextDecoder('latin1').decode(bytes));
+
+// Reading the whole project just to check it takes as long as compiling it, so look closely only at
+// what does not compile or does not look right.
+async function loadChecked (options) {
+    const {projectBytes} = options, head = utf8decode.decode(projectBytes.subarray(0, 200));
+    if (!/^\s*\{\s*"targets"/.test(head)) checkProject(projectBytes);
+    try {
+        const result = await loadProjectData(options);
+        result.looksAtPictures = looksAtPictures(projectBytes);
+        return result;
+    } catch (error) {
+        checkProject(projectBytes);
+        throw error;
+    }
+}
 
 export async function loadProject (id, options = {}) {
     const env = options.env || {};
     const now = env.perfNow || (() => performance.now());
     const t0 = now();
-    const source = options.saved ? savedSource(id) : scratchSource(id);
-    const [found, [rtBytes, bwcBytes]] = await Promise.all([source.project(), engine(options)]);
+    const source = openSource(id, options.saved);
+    const [found, [rtBytes, bwcBytes]] = await Promise.all([source.project, engine()]);
     const fetchMs = now() - t0;
 
-    let projectBytes = found.bytes, assetBytes = once(source.asset);
+    let projectBytes = found.bytes, assetBytes = source.asset;
     // Some projects are stored as a whole sb3 file.
     if (projectBytes[0] === 0x50 && projectBytes[1] === 0x4b) {
         const sb3 = await readSB3(new Blob([projectBytes]));
@@ -294,11 +238,7 @@ export async function loadProject (id, options = {}) {
         projectBytes = sb3.projectBytes;
         assetBytes = name => (sb3.assets.has(name) ? inside(name) : outside(name));
     }
-    const parsed = checkProject(projectBytes);
-    // Start independent asset fetches before the compiler has finished.
-    for (const name of scanAssetNames({targets: parsed.targets.map(t => [t.costumes, t.sounds])})) assetBytes(name).catch(() => {});
-
-    const result = await loadProjectData(Object.assign({}, options, {projectBytes, rtBytes, bwcBytes, assetBytes}));
+    const result = await loadChecked(Object.assign({}, options, {projectBytes, rtBytes, bwcBytes, assetBytes}));
     result.timing.fetch = fetchMs;
     result.title = found.title;
     result.author = found.author;
@@ -309,9 +249,8 @@ export async function loadSB3File (file, options = {}) {
     const env = options.env || {};
     const now = env.perfNow || (() => performance.now());
     const t0 = now();
-    const [sb3, [rtBytes, bwcBytes]] = await Promise.all([readSB3(file), engine(options)]);
-    checkProject(sb3.projectBytes);
-    const result = await loadProjectData(Object.assign({}, options, {
+    const [sb3, [rtBytes, bwcBytes]] = await Promise.all([readSB3(file), engine()]);
+    const result = await loadChecked(Object.assign({}, options, {
         projectBytes: sb3.projectBytes,
         rtBytes,
         bwcBytes,

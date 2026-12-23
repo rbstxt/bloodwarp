@@ -126,6 +126,8 @@ export class HostRuntime {
     }
 
     dateNow () { return this.env.now(); }
+    // Asked by scripts that run without screen refresh, to give up after half a second.
+    warpNow () { return this.dateNow(); }
     random () { return this.env.random(); }
     updateCurrentMSecs () {
         this.currentMSecs = this.dateNow();
@@ -439,10 +441,20 @@ export class HostRuntime {
 
     drawFrame () {
         if (!this.renderer) return;
+        const targets = this.targetPointersBackToFront();
+        const missing = this.renderer.missingImages && this.renderer.missingImages(this.memory, this.cmdPtr, targets);
+        if (missing) {
+            // The frame stays as it is, pen commands and all, until its pictures are there.
+            this.held = missing.then(() => {
+                this.held = null;
+                if (!this.disposed) this.drawFrame();
+            });
+            return;
+        }
         this.pictureChanged = false;
         // With interpolation the picture is drawn between steps; only the pen has to keep up here.
         if (this.deferDraw) this.renderer.flushPen(this.memory, this.cmdPtr);
-        else if (this.renderer.drawFrame) this.renderer.drawFrame(this.memory, this.cmdPtr, this.targetPointersBackToFront());
+        else if (this.renderer.drawFrame) this.renderer.drawFrame(this.memory, this.cmdPtr, targets);
         if (this.rt.rt_cmd_reset) this.rt.rt_cmd_reset();
         this.clearTargetDirty();
     }

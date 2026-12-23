@@ -13,7 +13,7 @@ const port = +(process.argv[2] ?? 8620);
 const find = path => {
     if (path.endsWith('/')) path += 'index.html';
     // Same layout as the published site: web/ at the root, next to dist/ and assets/.
-    const at = root + (/^\/(dist|assets|corpus)\//.test(path) ? '' : 'web') + path;
+    const at = root + (/^\/(dist|assets|corpus|web)\//.test(path) ? '' : 'web') + path;
     return statSync(at, {throwIfNoEntry: false})?.isFile() ? at : null;
 };
 

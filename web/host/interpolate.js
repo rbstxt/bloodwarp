@@ -29,6 +29,7 @@ export class Interpolator {
     // numbers are put back before anything else runs.
     draw (time) {
         const {runtime, before} = this;
+        if (runtime.held) return;
         const saved = [];
         for (const target of runtime.targets) {
             const old = before.get(target);

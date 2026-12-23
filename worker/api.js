@@ -20,6 +20,7 @@ export async function handleApi (request) {
     return Response.json({
         title: String(project.title || ''),
         author: String((project.author && project.author.username) || ''),
-        token: String(project.project_token || '')
+        token: String(project.project_token || ''),
+        modified: String((project.history && project.history.modified) || '')
     }, {headers: {'cache-control': 'private, max-age=30'}});
 }

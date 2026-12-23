@@ -10,6 +10,10 @@ const loaders = { name: 'webpack-loaders', setup (b) {
   b.onResolve({ filter: /^scratch-(vm|render|audio|parser|render-fonts)$/ }, a => ({ path: alias[a.path] }));
   // IDの生成がMath.randomを食うと、作品側の乱数列がずれて比較できなくなる。別の乱数にする。
   b.onLoad({ filter: /scratch-vm\/src\/util\/uid\.js$/ }, a => ({ contents: 'let uidSeed = 7;\n' + readFileSync(a.path, 'utf8').replace('Math.random()', '((uidSeed = uidSeed * 16807 % 2147483647) / 2147483647)'), loader: 'js' }));
+  // 文字の表をファイルから読む書き方なので、中身を埋め込む
+  const trie = a => readFileSync(dirname(a.path) + '/classes.trie').toString('base64');
+  b.onLoad({ filter: /linebreak\/src\/linebreaker\.js$/ }, a => ({ contents: readFileSync(a.path, 'utf8').replace("fs.readFileSync(__dirname + '/classes.trie', 'base64')", () => `"${trie(a)}"`), loader: 'js' }));
+  b.onLoad({ filter: /grapheme-breaker\/src\/GraphemeBreaker\.js$/ }, a => ({ contents: readFileSync(a.path, 'utf8').replace("fs.readFileSync(__dirname + '/classes.trie')", () => `Uint8Array.from(atob("${trie(a)}"), c => c.charCodeAt(0))`), loader: 'js' }));
   b.onLoad({ filter: /.*/, namespace: 'raw' }, a => ({ contents: readFileSync(a.path), loader: 'text' })); b.onLoad({ filter: /.*/, namespace: 'b64' }, a => ({ contents: readFileSync(a.path), loader: 'base64' }));
   b.onLoad({ filter: /.*/, namespace: 'ab' }, a => ({ contents: 'module.exports = require("data").buffer', loader: 'js' })); b.onLoad({ filter: /.*/, namespace: 'empty' }, () => ({ contents: 'module.exports = class {}' }));
 } };

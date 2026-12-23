@@ -69,6 +69,7 @@ export class Player {
         this.close();
         const turn = this.turn = (this.turn || 0) + 1;
         await this.ensureRenderer();
+        this.renderer.lazy = !this.headless;
         const audio = this.audio = new HostAudio({headless: this.headless, now: () => Date.now()});
         const result = await load({renderer: this.renderer, audio, env: this.env, onProgress});
         if (turn !== this.turn) {
@@ -81,7 +82,10 @@ export class Player {
 
     close () {
         this.stopLoop();
-        if (this.runtime) this.runtime.stopAll();
+        if (this.runtime) {
+            this.runtime.stopAll();
+            this.runtime.disposed = true;
+        }
         if (this.audio) this.audio.dispose();
         this.showAsk(null);
         this.monitorContainer.textContent = '';
@@ -108,16 +112,38 @@ export class Player {
         this.fitStage();
         this.setInterpolation(!!config.interpolation);
         this.startLoop();
+        this.started = false;
+        // After the start button has been painted.
+        requestAnimationFrame(() => setTimeout(() => this.audio === result.runtime.audio && this.audio.begin(), 0));
+        this.openCostumes(result.looksAtPictures);
         this.prepareCostumes();
+    }
+
+    // Opens the pictures nobody has needed yet: fast while the project waits for its start, then only
+    // in spare moments. A project that reads pictures starts when all are open.
+    openCostumes (needed) {
+        const {runtime, renderer: {costumes}} = this;
+        if (!costumes || !costumes.openSome) return;
+        const idle = typeof requestIdleCallback === 'function' ? requestIdleCallback : callback => setTimeout(callback, 20);
+        const all = (async () => {
+            while (this.runtime === runtime && costumes.closed.size) {
+                const calm = this.started && !needed;
+                await new Promise(resolve => idle(resolve, calm ? undefined : {timeout: 50}));
+                await costumes.openSome(calm ? 1 : 16);
+            }
+            await Promise.all([...costumes.unready].map(costume => costumes.open(costume)));
+        })();
+        this.picturesReady = needed ? all : null;
+        if (needed) all.then(() => { if (this.runtime === runtime) this.picturesReady = null; });
     }
 
     // Large drawings take long to examine, which would hold up the frame that first shows them.
     prepareCostumes () {
         if (typeof requestIdleCallback !== 'function') return;
         const {runtime, renderer: {costumes}} = this;
-        this.started = false;
         const some = deadline => {
             if (this.runtime !== runtime || this.started) return;
+            if (costumes.unready.size) return void setTimeout(() => requestIdleCallback(some), 100);
             let more = true;
             while (more && deadline.timeRemaining() > 5) more = costumes.prepareNext();
             if (more) requestIdleCallback(some);
@@ -186,7 +212,7 @@ export class Player {
     stepFrame () {
         if (!this.runtime) return 0;
         // Wait for the GPU instead of running ahead of it, so what is shown stays current.
-        if (this.renderer.isBehind && this.renderer.isBehind()) return 0;
+        if (this.runtime.held || (this.renderer.isBehind && this.renderer.isBehind())) return 0;
         const a = realNow();
         if (this.interpolator) this.interpolator.remember();
         this.stepTime = a;
@@ -333,11 +359,18 @@ export function setupPage () {
         return open(file.name, progress => player.loadFile(file, progress));
     };
 
-    const flag = () => {
-        if (!player.runtime) return;
-        cover.hidden = true;
+    const flag = async () => {
+        const {runtime} = player;
+        if (!runtime) return;
         player.started = true;
-        player.runtime.greenFlag();
+        player.audio.begin();
+        if (player.picturesReady) {
+            if (!cover.hidden) show('画像を準備しています');
+            await player.picturesReady;
+            if (player.runtime !== runtime) return;
+        }
+        cover.hidden = true;
+        runtime.greenFlag();
     };
     $('[data-flag]').addEventListener('click', flag);
     start.addEventListener('click', flag);
@@ -416,6 +449,8 @@ function installReferenceAPI (player) {
                 const timer = result.runtime.scheduler.timer;
                 const elapsed = timer.timeElapsed.bind(timer);
                 timer.timeElapsed = () => { this.tick(); return elapsed(); };
+                const {runtime} = result, warpNow = runtime.warpNow.bind(runtime);
+                runtime.warpNow = () => { this.tick(); return warpNow(); };
             }
             return {
                 fetch_ms: timing.fetch,
@@ -458,6 +493,7 @@ function installReferenceAPI (player) {
         key (key, isDown) { player.runtime.input.key(key, isDown); },
         mouse (x, y, isDown) { player.runtime.input.mouseCanvas(x, y, isDown, 480, 360); },
         shot () {
+            player.runtime.renderer.stale = true;
             player.runtime.drawFrame();
             return player.runtime.renderer.screenshot();
         },

@@ -337,6 +337,10 @@ function functionComparisonFormatting() {
   // Formatting is observable after join forces numbers through Scratch's string conversion.
   for (const x of ['1e21', '1e20', '1e-7', '0.000001', '-0', 'NaN', 'Infinity', '-Infinity', '9007199254740993', '0.30000000000000004', '5e-324', '1.7976931348623157e308']) rec('out:format:' + x, op('operator_join', { STRING1: str(''), STRING2: str(x) }));
   for (const x of [0.1 + 0.2, 1e21, 1e-7, -0, 9007199254740993]) rec('out:formatnum:' + String(x), op('operator_join', { STRING1: str(''), STRING2: num(x) }));
+  // Names are text even where the compiler knows them: 'box' is not 0.
+  const names = [['costume', () => op('looks_costumenumbername', {}, { NUMBER_NAME: ['name', null] })], ['backdrop', () => op('looks_backdropnumbername', {}, { NUMBER_NAME: ['name', null] })],
+    ['letter', () => op('operator_letter_of', { LETTER: num(1), STRING: str('box') })], ['join', () => op('operator_join', { STRING1: str('b'), STRING2: str('ox') })]];
+  for (const [n, value] of names) for (const x of ['0', 'box', '']) for (const kind of ['equals', 'lt', 'gt']) rec(`out:name:${n}:${kind}:${x}`, op('operator_' + kind, { OPERAND1: value(), OPERAND2: str(x) }));
   b.flag(out);
   finish('comparisons_formatting', b, { frames: 4 });
 }

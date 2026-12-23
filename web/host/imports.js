@@ -58,7 +58,7 @@ export function createHostImports (runtime) {
     };
 
     return {
-        now: () => runtime.dateNow(),
+        now: () => runtime.warpNow(),
         days: () => {
             const msPerDay = 24 * 60 * 60 * 1000;
             const start = new Date(2000, 0, 1);

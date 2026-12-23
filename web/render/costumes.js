@@ -1,8 +1,9 @@
 // MPL-2.0. Costume skin, SVG MIP and atlas logic ported from scratch-render BitmapSkin.js, SVGSkin.js and scratch-svg-renderer.
 import {Silhouette} from './silhouette.js';
-import {loadSvgString, serializeSvgToString} from './svg/load-svg.js';
+import {loadSvgString, serializeSvgToString, inlineSvgFonts} from './svg/load-svg.js';
 import {findCover} from './cover.js';
-import {getScratchFonts} from './fonts.js';
+import {fontsFor} from './fonts.js';
+import {imageHeader} from './image-size.js';
 import {createTexture, uploadTexture} from './gl.js';
 
 const INDEX_OFFSET = 8;
@@ -176,6 +177,11 @@ export class CostumeStore {
         this.bytes = 0;
         this.time = 0;
         this.prepared = 0;
+        // Opening a drawing costs the browser some 2 ms, so a player that can wait for a picture opens
+        // them when they are needed, and the rest while nothing else is going on.
+        this.lazy = false;
+        this.closed = new Set();
+        this.unready = new Set();
         this.canvas = document.createElement('canvas');
     }
 
@@ -241,6 +247,14 @@ export class CostumeStore {
         if (own !== this.costumes) return costume;
         costume.id = globalId;
         this.costumes[globalId] = costume;
+        if (costume.imageLoaded) return this._metrics(costume);
+        this.unready.add(costume);
+        if (this.lazy) this.closed.add(costume);
+        else this.open(costume);
+        return this._metrics(costume);
+    }
+
+    _metrics (costume) {
         return {
             width: costume.width,
             height: costume.height,
@@ -249,14 +263,29 @@ export class CostumeStore {
         };
     }
 
-    async _addBitmap (bytes, cx, cy, res) {
-        let image = await decodeImage(bytes);
-        let effectiveRes = res || 2;
-        if (effectiveRes === 1) {
-            image = resizeNearest(image, image.width * 2, image.height * 2);
-            effectiveRes = 2;
+    /** Makes the picture of a costume ready to draw. The promise never fails. */
+    open (costume) {
+        this.closed.delete(costume);
+        return costume.opening ||= costume.open().catch(error => console.warn(`costume ${costume.id}: ${error.message}`)).then(() => {
+            costume.imageLoaded = true;
+            this.unready.delete(costume);
+        });
+    }
+
+    /** Opens the next costumes nobody has asked for yet. Null when all are open. */
+    openSome (count) {
+        const work = [];
+        for (const costume of this.closed) {
+            if (work.length === count) break;
+            work.push(this.open(costume));
         }
-        const [pixelWidth, pixelHeight] = imageSize(image);
+        return work.length ? Promise.all(work) : null;
+    }
+
+    async _addBitmap (bytes, cx, cy, res) {
+        const known = imageHeader(bytes), image = known ? null : await decodeImage(bytes);
+        const enlarged = res === 1 ? 2 : 1, effectiveRes = enlarged === 2 ? 2 : res || 2;
+        const [pixelWidth, pixelHeight] = (known || imageSize(image)).map(size => size * enlarged);
         const costume = {
             type: 'bitmap',
             width: pixelWidth / effectiveRes,
@@ -265,20 +294,26 @@ export class CostumeStore {
             centerY: Math.fround(typeof cy === 'number' ? cy / (res || 2) : pixelHeight / effectiveRes / 2),
             pixelWidth,
             pixelHeight,
-            source: image,
+            source: null,
+            imageLoaded: false,
             variants: new Map(),
             silhouette: new Silhouette(),
-            maxTextureScale: 1
+            maxTextureScale: 1,
+            open: async () => {
+                const decoded = image || await decodeImage(bytes);
+                costume.source = enlarged === 2 ? resizeNearest(decoded, pixelWidth, pixelHeight) : decoded;
+                costume.silhouette.update(costume.source);
+            }
         };
-        costume.silhouette.update(image);
+        if (!this.lazy || !known) await this.open(costume);
         return costume;
     }
 
     async _addSvg (bytes, cx, cy) {
         const text = new TextDecoder().decode(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
         const svgTag = loadSvgString(text, false);
-        const fonts = getScratchFonts();
-        const svgText = serializeSvgToString(svgTag, fonts);
+        const plain = serializeSvgToString(svgTag);
+        const svgText = plain.includes('font-family="') ? inlineSvgFonts(plain, await fontsFor(plain)) : plain;
         const {x, y, width, height} = svgTag.viewBox.baseVal;
         const maxDimension = Math.ceil(Math.max(width, height));
         let maxTextureScale = 1;
@@ -300,13 +335,14 @@ export class CostumeStore {
             silhouette: null,
             silhouetteScale: 0,
             largestMIPScale: 0,
-            maxTextureScale
+            maxTextureScale,
+            // Not waited for: the size is already known.
+            open: () => new Promise((resolve, reject) => {
+                costume.source.onload = resolve;
+                costume.source.onerror = () => reject(new Error('the drawing cannot be shown'));
+                costume.source.src = `data:image/svg+xml;utf8,${encodeURIComponent(svgText)}`;
+            })
         };
-        // Match SVGSkin: decoding proceeds in parallel with the rest of project
-        // loading. Metrics are already known from the viewBox, so addCostume does
-        // not have to wait for the raster decoder.
-        costume.source.onload = () => { costume.imageLoaded = true; };
-        costume.source.src = `data:image/svg+xml;utf8,${encodeURIComponent(svgText)}`;
         return costume;
     }
 
@@ -376,6 +412,7 @@ export class CostumeStore {
             variant.holder.lastUse = this.time;
             return variant;
         }
+        if (costume.type === 'bitmap' && !costume.source) return null;
         if (costume.type === 'bitmap') return this._store(costume, 0, costume.source, costume.pixelWidth, costume.pixelHeight);
 
         if (!costume.imageLoaded || (costume.emptyMips && costume.emptyMips.has(level))) return null;
@@ -421,6 +458,8 @@ export class CostumeStore {
         this.atlas.pages.length = 0;
         this.bytes = 0;
         this.costumes = [];
+        this.closed.clear();
+        this.unready.clear();
         this.prepared = 0;
     }
 }
