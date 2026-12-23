@@ -90,11 +90,13 @@ export function decodeADPCMWav (bytes) {
 }
 
 export class HostAudio {
-    constructor ({headless = false, now = () => Date.now(), AudioContextClass = null} = {}) {
+    constructor ({headless = false, now = () => Date.now(), AudioContextClass = null, output = null} = {}) {
         this.headless = headless;
         this.now = now;
         this.AudioContextClass = AudioContextClass || (typeof AudioContext !== 'undefined' ? AudioContext : null);
-        this.context = null;
+        // `output`, a node of somebody else's context, takes the place of a context of our own.
+        this.output = output;
+        this.context = output ? output.context : null;
         this.sounds = new Map();
         this.players = new Set();
         this.bySpriteSound = new Map();
@@ -107,7 +109,7 @@ export class HostAudio {
     ensureContext () {
         if (this.headless || !this.AudioContextClass) return null;
         if (!this.context) this.context = new this.AudioContextClass();
-        if (this.context.state === 'suspended') this.context.resume().catch(() => {});
+        if (this.context.state === 'suspended' && !this.output) this.context.resume().catch(() => {});
         return this.context;
     }
 
@@ -222,7 +224,7 @@ export class HostAudio {
         source.playbackRate.value = player.rate;
         source.connect(gain);
         gain.connect(pan.input);
-        pan.output.connect(ctx.destination);
+        pan.output.connect(this.output || ctx.destination);
         player.source = source;
         player.gain = gain;
         player.panNodes = pan;
@@ -260,7 +262,7 @@ export class HostAudio {
     dispose () {
         this.stopAll();
         this.sounds.clear();
-        if (this.context) this.context.close().catch(() => {});
+        if (this.context && !this.output) this.context.close().catch(() => {});
         this.context = null;
     }
 

@@ -201,7 +201,7 @@ export class Extensions {
                 source.playbackRate.value = rate;
                 gain.gain.setValueAtTime(volume, context.currentTime);
                 source.connect(gain);
-                gain.connect(context.destination);
+                gain.connect(audio.output || context.destination);
                 source.onended = () => {
                     this.sounding--;
                     gain.disconnect();
@@ -261,7 +261,7 @@ export class Extensions {
             source.playbackRate.value = rate;
             gain.gain.value = 2.5;
             source.connect(gain);
-            gain.connect(context.destination);
+            gain.connect(audio.output || context.destination);
             source.onended = () => {
                 player.done = true;
                 audio.players.delete(player);

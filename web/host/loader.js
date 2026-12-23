@@ -63,7 +63,8 @@ function makeAssetFetcherSB3 (assets) {
     };
 }
 
-export async function compileProject ({projectBytes, rtBytes, bwcBytes, renderer, audio, env, monitors, rtImportsExtra = {}}) {
+// `config` replaces what the project says about itself: frame rate, stage size, limits and so on.
+export async function compileProject ({projectBytes, rtBytes, bwcBytes, renderer, audio, env, monitors, config, rtImportsExtra = {}}) {
     const timing = {fetch: 0, compile: 0, instantiate: 0, assets: 0};
     const now = env && env.perfNow ? env.perfNow : () => performance.now();
     let t0 = now();
@@ -94,6 +95,8 @@ export async function compileProject ({projectBytes, rtBytes, bwcBytes, renderer
         throw new Error(`compiler produced invalid info JSON: ${error.message}`);
     }
 
+    if (config) info.config = Object.assign({}, info.config, config);
+
     // The static image belongs at the base supplied to bwc_emit.
     rt.memory && writeBytes(rt.memory, base, output.image);
 
@@ -122,8 +125,8 @@ export async function compileProject ({projectBytes, rtBytes, bwcBytes, renderer
     return {runtime, info, output, timing, base};
 }
 
-export async function loadProjectData ({projectBytes, assetBytes, rtBytes, bwcBytes, renderer, audio, env, monitors, rtImportsExtra, onProgress}) {
-    const result = await compileProject({projectBytes, rtBytes, bwcBytes, renderer, audio, env, monitors, rtImportsExtra});
+export async function loadProjectData ({projectBytes, assetBytes, rtBytes, bwcBytes, renderer, audio, env, monitors, config, rtImportsExtra, onProgress}) {
+    const result = await compileProject({projectBytes, rtBytes, bwcBytes, renderer, audio, env, monitors, config, rtImportsExtra});
     const {runtime, info, timing} = result;
     const rt = runtime.rt;
     const now = env && env.perfNow ? env.perfNow : () => performance.now();
@@ -209,7 +212,7 @@ export async function loadProjectData ({projectBytes, assetBytes, rtBytes, bwcBy
 
 // Blocks that look at the pictures themselves, which must then all be ready before the start.
 const LOOKS = /"(?:sensing_touchingobject|sensing_touchingcolor|sensing_coloristouchingcolor|motion_ifonedgebounce)"/;
-const looksAtPictures = bytes => bytes.length > 0x4000000 || LOOKS.test(new TextDecoder('latin1').decode(bytes));
+export const looksAtPictures = bytes => bytes.length > 0x4000000 || LOOKS.test(new TextDecoder('latin1').decode(bytes));
 
 // Reading the whole project just to check it takes as long as compiling it, so look closely only at
 // what does not compile or does not look right.
