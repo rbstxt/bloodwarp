@@ -4,6 +4,7 @@ const wrapClamp = (n, min, max) => {
     const range = max - min + 1;
     return min + ((((n - min) % range) + range) % range);
 };
+const TEXT = -6n; // the top 16 bits of a text, 0xFFFA, as the signed number wasm passes
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 const keyArgToScratch = value => {
@@ -31,7 +32,16 @@ export function createHostImports (runtime) {
     const V = runtime.values;
     const rt = runtime.rt;
     const js = bits => V.bitsToJS(bits);
-    const str = bits => String(js(bits));
+    // Texts written in the project stay where they are, unlike those made while it runs.
+    const written = new Map();
+    const str = bits => {
+        if ((bits >> 48n) !== TEXT) return String(js(bits));
+        const ptr = Number(bits & 0xffffffffn), known = written.get(ptr);
+        if (known !== undefined) return known;
+        const text = V.readString(ptr);
+        if (ptr >= runtime.image.from && ptr < runtime.image.to) written.set(ptr, text);
+        return text;
+    };
     const target = ptr => runtime.targetFromPtr(ptr | 0);
     // Volume and sound effect blocks return Promise.resolve() in scratch-vm, which costs one
     // frame. Without the misc limits they only ask for a redraw.

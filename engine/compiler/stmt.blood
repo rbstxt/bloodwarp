@@ -5,7 +5,8 @@ pub const FSTART: u64 = IMPORTS
 pub const FRUN: u64 = IMPORTS + 1
 pub const FMOD: u64 = IMPORTS + 2
 pub const FSTUCK: u64 = IMPORTS + 3
-pub const FIRST: u64 = IMPORTS + 4
+pub const FSPIN: u64 = IMPORTS + 4
+pub const FIRST: u64 = IMPORTS + 5
 
 fn label(mut c: C) -> u64 {
     c.labels += 1
@@ -1237,6 +1238,45 @@ fn helpers(mut c: C) {
     c.i32(0)
     c.b(0x0B)
     finish(mut c, ">i", 0)
+    // spin(func, T, frame, cmd, 期限): スレッドが1つだけの時の周回。中断したら、絵が変わるか、
+    // スレッドが増えるか、期限が来るまで続ける
+    begin(mut c, 5)
+    let r = local(mut c, TI)
+    c.b(0x03)
+    c.b(TI)
+    c.get_(0)
+    c.get_(1)
+    c.get_(2)
+    c.call_(FRUN)
+    c.tee_(r)
+    c.i32(1)
+    c.b(0x47)
+    c.b(0x04)
+    c.b(0x40)
+    c.get_(r)
+    c.b(0x0F)
+    c.b(0x0B)
+    c.b(0x23)
+    c.b(0)
+    c.mem(I32LD, 20)
+    let words: Vec<u64> = [4, 16, 28, 36, 44, 48]
+    for off in words {
+        c.get_(3)
+        c.mem(I32LD, off)
+        c.b(0x72)
+    }
+    c.b(0x45)
+    c.b(0x04)
+    c.b(0x40)
+    c.call_(H_NOW)
+    c.get_(4)
+    c.b(0x63)
+    c.b(0x0D)
+    c.b(1)
+    c.b(0x0B)
+    c.i32(1)
+    c.b(0x0B)
+    finish(mut c, "iiiif>i", 5)
 }
 
 pub fn emit(mut c: C) -> Vec<u8> {
@@ -1258,5 +1298,5 @@ pub fn emit(mut c: C) -> Vec<u8> {
         }
     }
     c.coderel = move keep
-    module(mut c, c.scripts.len(), FRUN, FSTART)
+    module(mut c, c.scripts.len(), FRUN, FSPIN, FSTART)
 }

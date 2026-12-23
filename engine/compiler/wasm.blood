@@ -232,7 +232,7 @@ fn name(mut o: Vec<u8>, s: str) {
 }
 
 /// モジュール全体。coderelはモジュール内の位置に直す
-pub fn module(mut c: C, scripts: u64, run: u64, start: u64) -> Vec<u8> {
+pub fn module(mut c: C, scripts: u64, run: u64, spin: u64, start: u64) -> Vec<u8> {
     let m: Vec<u8> = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
     let tab = import_table()
     let im: Vec<u8> = []
@@ -269,10 +269,13 @@ pub fn module(mut c: C, scripts: u64, run: u64, start: u64) -> Vec<u8> {
     leb(mut g, tag)
     section(mut m, 13, g)
     section(mut m, 6, [2, TI, 1, 0x41, 0, 0x0B, TI, 1, 0x41, 0, 0x0B])
-    let e: Vec<u8> = [1]
+    let e: Vec<u8> = [2]
     name(mut e, "run")
     e.push(0)
     leb(mut e, run)
+    name(mut e, "spin")
+    e.push(0)
+    leb(mut e, spin)
     section(mut m, 7, e)
     let s: Vec<u8> = []
     leb(mut s, start)
@@ -296,10 +299,10 @@ pub fn module(mut c: C, scripts: u64, run: u64, start: u64) -> Vec<u8> {
 /// 関数名。プロファイラとスタックトレースのため
 fn names(c: C) -> Vec<u8> {
     let b: Vec<u8> = []
-    leb(mut b, 4 + c.scripts.len() + c.ps.len())
-    let fixed = ["start", "run", "mod", "random"]
+    leb(mut b, 5 + c.scripts.len() + c.ps.len())
+    let fixed = ["start", "run", "mod", "stuck", "spin"]
     for i in 0..4u64 {
-        leb(mut b, FIRST - 4 + i)
+        leb(mut b, FSTART + i)
         name(mut b, fixed[i])
     }
     for i in 0..c.scripts.len() {

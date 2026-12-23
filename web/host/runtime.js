@@ -11,6 +11,7 @@ export class HostRuntime {
         this.memory = rt.memory;
         this.values = new Values(rt);
         this.projectExports = projectExports;
+        this.image = {from: 0, to: 0}; // where the project's own data lies
         this.info = info;
         this.renderer = renderer;
         this.audio = audio;
@@ -391,15 +392,17 @@ export class HostRuntime {
         // in the command buffer. scratch-vm turns those mutations into
         // redrawRequested immediately; mirroring that here is what prevents a
         // non-warp loop from running more than one iteration in a frame.
-        const v = this.values;
-        v.refresh();
-        if (v.readI32(this.cmdPtr + 4) || v.readI32(this.cmdPtr + 16) ||
-            v.readI32(this.cmdPtr + 28) || v.readI32(this.cmdPtr + 36)) {
-            this.redrawRequested = true;
-        }
+        const values = this.values;
+        values.refresh();
+        const i32 = values.i32, cmd = this.cmdPtr >> 2;
+        if (i32[cmd + 1] | i32[cmd + 4] | i32[cmd + 7] | i32[cmd + 9]) this.redrawRequested = true;
+        // rt sets this word along with any target's. Only hidden targets being dirty stays so until
+        // rt marks one again, which it also does when one is shown.
+        if (!i32[cmd + 11]) return;
+        i32[cmd + 11] = 0;
         for (const target of this.targets) {
             if (target.disposed) continue;
-            if (v.readI32(target.ptr + TargetOffset.dirty) && (target.visible || target.isStage)) {
+            if (i32[(target.ptr + TargetOffset.dirty) >> 2] && (target.visible || target.isStage)) {
                 this.redrawRequested = true;
                 break;
             }

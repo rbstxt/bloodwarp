@@ -107,6 +107,8 @@ export async function compileProject ({projectBytes, rtBytes, bwcBytes, renderer
         env
     });
 
+    runtime.image = {from: base, to: base + output.image.length};
+
     t0 = now();
     const rtImport = {};
     for (const [key, value] of Object.entries(rt)) rtImport[key] = value;

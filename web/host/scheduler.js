@@ -109,12 +109,14 @@ export class Scheduler {
 
     _stopThread (thread) {
         thread.isKilled = true;
+        this.runtime.values.writeI32(this.runtime.cmdPtr + 48, 1);
         this.retireThread(thread);
     }
 
     _pushThread (script, target, opts = {}) {
         const thread = new CompiledThread(this, script, target, opts);
         this.runtime.threads.push(thread);
+        this.runtime.values.writeI32(this.runtime.cmdPtr + 48, 1);
         if (!thread.stackClick && !thread.updateMonitor) this.runtime.threadMap.set(thread.id, thread);
         return thread;
     }
@@ -135,6 +137,7 @@ export class Scheduler {
         }
         // This odd fallback is deliberate runtime.js behaviour.
         this.runtime.threads.push(thread);
+        this.runtime.values.writeI32(this.runtime.cmdPtr + 48, 1);
         return thread;
     }
 
@@ -212,7 +215,7 @@ export class Scheduler {
         }
     }
 
-    stepThread (thread) {
+    stepThread (thread, until = 0) {
         if (!thread.alive || !thread.target || thread.target.disposed) {
             this.retireThread(thread);
             return;
@@ -220,7 +223,12 @@ export class Scheduler {
         thread.executing = true;
         let result = 0;
         try {
-            result = this.runtime.projectExports.run(thread.func | 0, thread.target.ptr | 0, thread.framePtr | 0) | 0;
+            const {projectExports, threads, cmdPtr, values} = this.runtime;
+            if (until && threads.length === 1) {
+                // Passes with nothing else to do between them need not come back here.
+                values.writeI32(cmdPtr + 48, 0);
+                result = projectExports.spin(thread.func | 0, thread.target.ptr | 0, thread.framePtr | 0, cmdPtr | 0, until) | 0;
+            } else result = projectExports.run(thread.func | 0, thread.target.ptr | 0, thread.framePtr | 0) | 0;
             // 3: it stopped where it had stopped before, and changed nothing on the way there.
             if (result === 3) this.idle++;
         } catch (error) {
@@ -249,6 +257,8 @@ export class Scheduler {
         const WORK_TIME = 0.75 * runtime.currentStepTime;
         runtime.updateCurrentMSecs();
         this.timer.start();
+        // Measurements that count the passes replace timeElapsed.
+        const until = this.timer.timeElapsed === StepTimer.prototype.timeElapsed && !runtime.turboMode ? this.timer.startTime + WORK_TIME : 0;
         let numActiveThreads = Infinity;
         let ranFirstTick = false;
         const doneThreads = [];
@@ -271,7 +281,7 @@ export class Scheduler {
                     activeThread.status = STATUS_RUNNING;
                 }
                 if (activeThread.status === STATUS_RUNNING || activeThread.status === STATUS_YIELD) {
-                    this.stepThread(activeThread);
+                    this.stepThread(activeThread, until);
                 }
                 if (activeThread.status === STATUS_RUNNING) numActiveThreads++;
                 if (this.threadDone(activeThread)) stoppedThread = true;

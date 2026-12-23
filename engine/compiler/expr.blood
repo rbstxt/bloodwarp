@@ -94,6 +94,45 @@ fn chk(mut c: C) {
     free(mut c, TD, t)
 }
 
+/// 割る数が小さな正の整数の定数なら、その値。ほかは0
+fn small_modulus(c: C, n: N) -> f64 {
+    if n.op != Op.Mod || c.ns[n.b].op != Op.Num { return 0.0 }
+    let k = c.ns[n.b].f
+    if k > 0.0 && k <= 2097152.0 && k == k.floor() { k } else { 0.0 }
+}
+
+/// 積まれたf64をkで割った余り。rt_modの近道をその場で行い、余りが正と分からなければ関数へ回す
+fn modulo(mut c: C, k: f64) {
+    let t = local(mut c, TD)
+    let r = local(mut c, TD)
+    c.tee_(t)
+    c.get_(t)
+    c.f64(k)
+    c.b(0xA3)
+    c.b(0x9C)
+    c.f64(k)
+    c.b(0xA2)
+    c.b(0xA1)
+    c.tee_(r)
+    c.f64(0.0)
+    c.b(0x64)
+    c.get_(t)
+    c.b(0x99)
+    c.f64(2147483648.0)
+    c.b(0x63)
+    c.b(0x71)
+    c.b(0x04)
+    c.b(TD)
+    c.get_(r)
+    c.b(0x05)
+    c.get_(t)
+    c.f64(k)
+    c.call_(FMOD)
+    c.b(0x0B)
+    free(mut c, TD, t)
+    free(mut c, TD, r)
+}
+
 /// 積まれた値(f64)に演算をかける
 fn oper(mut c: C, o: Op) {
     match o {
@@ -215,6 +254,11 @@ pub fn nf(mut c: C, i: u64) {
     }
     if is_arith(n.op) {
         nf(mut c, n.a)
+        let k = small_modulus(c, n)
+        if k > 0.0 {
+            modulo(mut c, k)
+            return
+        }
         if is_binary(n.op) { nf(mut c, n.b) }
         oper(mut c, n.op)
         return
@@ -497,6 +541,11 @@ fn ns(mut c: C, i: u64) {
 fn nv(mut c: C, i: u64) {
     let n = c.ns[i]
     ns(mut c, n.a)
+    let k = small_modulus(c, n)
+    if k > 0.0 {
+        modulo(mut c, k)
+        return
+    }
     if is_binary(n.op) { ns(mut c, n.b) }
     oper(mut c, n.op)
 }

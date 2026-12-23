@@ -163,6 +163,8 @@ export function makeRuntime ({scriptSpecs, behaviors, targetCount = 2, targetNam
         const thread = runtime.scheduler.activeThread;
         return behavior({runtime, script, thread, target: runtime.targetFromPtr(targetPtr), framePtr, state: dv().getInt32(framePtr, true), setState: value => dv().setInt32(framePtr, value, true)}) | 0;
     };
+    // One pass at a time is allowed: spin only saves the way back to the host.
+    runtime.projectExports.spin = runtime.projectExports.run;
     return {runtime, rt, renderer, scripts, targets: runtime.targets};
 }
 
