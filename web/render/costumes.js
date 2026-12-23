@@ -198,6 +198,7 @@ export class CostumeStore {
         const x = entry ? entry.x : 0, y = entry ? entry.y : 0, w = entry ? size : width, h = entry ? size : height;
         const variant = {
             texture: holder.texture, holder, costume, level, width, height,
+            partial: width !== wholeWidth || height !== wholeHeight,
             // Size of the whole texture, for sampling single texels.
             textureWidth: w, textureHeight: h,
             // Where the whole costume would lie in the texture, and the part that is really there.

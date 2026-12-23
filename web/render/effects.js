@@ -85,6 +85,30 @@ export const transformColor = (fx, mask, inOutColor) => {
     return inOutColor;
 };
 
+// What the color and brightness effects make of one color (0 to 1), as the shader does it. The shader's
+// clamp turns "not a number" into 0; projects set the color effect to Infinity, which gives that.
+const unit = x => (x > 0 ? Math.min(x, 1) : 0);
+export const tintColor = (color, fx, mask, out) => {
+    const e = 1e-3;
+    let r = Math.min(color[0] / (1 + e), 1), g = Math.min(color[1] / (1 + e), 1), b = Math.min(color[2] / (1 + e), 1);
+    if ((mask & 1) !== 0) {
+        // convertRGB2HSV
+        const blue = b > g, top = blue ? b : g, second = blue ? g : b, red = r > top;
+        const v0 = red ? r : top, last = red ? top : r, offset = red ? (blue ? -1 : 0) : (blue ? 2 / 3 : -1 / 3);
+        const c = v0 - Math.min(second, last);
+        let hue = Math.abs(offset + ((last - second) / ((6 * c) + e))), s = c / (v0 + e), v = v0;
+        if (v < 0.055) { hue = 0; s = 1; v = 0.055; } else if (s < 0.09) { hue = 0; s = 0.09; }
+        hue += fx[0];
+        hue -= Math.floor(hue);
+        const k = v * s;
+        r = (unit(Math.abs((hue * 6) - 3) - 1) * k) + v - k;
+        g = (unit(2 - Math.abs((hue * 6) - 2)) * k) + v - k;
+        b = (unit(2 - Math.abs((hue * 6) - 4)) * k) + v - k;
+    }
+    if ((mask & 32) !== 0) { r = unit(r + fx[5]); g = unit(g + fx[5]); b = unit(b + fx[5]); }
+    out[0] = r * (1 + e); out[1] = g * (1 + e); out[2] = b * (1 + e);
+};
+
 export const transformPoint = (fx, mask, skinWidth, skinHeight, srcX, srcY, dst) => {
     let x = srcX, y = srcY;
     if ((mask & EFFECT.mosaic.mask) !== 0) {

@@ -131,7 +131,7 @@ priv fn zero_bytes(addr: u64, bytes: u64) needs { std.Unsafe, Heap } {
     }
 }
 
-// Non-overlapping copy.
+// Copies upwards, so the blocks may overlap when dst is below src.
 priv fn copy_bytes(dst: u64, src: u64, bytes: u64) needs { std.Unsafe, Heap } {
     let n: u64 = bytes / 8u64
     let i: u64 = 0
@@ -1591,9 +1591,34 @@ priv fn list_note_value(l: u64, v: u64) needs { std.Unsafe, Heap } {
     }
 }
 
+// Items may start past the beginning of their block: deleting near the front moves the start
+// instead of the whole rest. The number of skipped slots is in the upper bits of the flags.
+@inline(always)
+priv fn list_gap(l: u64) -> u32 needs { std.Unsafe, Heap } { list_flags(l) >> 2u32 }
+
+priv fn list_set_start(l: u64, data: u64, cap: u32, gap: u32) needs { std.Unsafe, Heap } {
+    wr32(l, data.to_u32())
+    wr32(l + 8u64, cap)
+    wr32(l + 12u64, (list_flags(l) & 3u32) | (gap << 2u32))
+}
+
+priv fn list_release(l: u64) needs { std.Unsafe, Heap } {
+    let data: u64 = list_data(l)
+    if data != 0u64 && (list_flags(l) & STATIC) == 0u32 { fixed_free_inner((data - list_gap(l).to_u64() * 8u64).to_u32()) }
+}
+
 priv fn list_grow_inner(l: u64, mincap: u32) -> bool needs { std.Unsafe, Heap } {
     let cap: u32 = list_cap(l)
     if cap >= mincap { return true }
+    let gap: u32 = list_gap(l)
+    // A queue: enough was taken from the front to move back instead of growing.
+    if gap != 0u32 && gap >= list_len(l) / 2u32 && cap + gap >= mincap {
+        let from: u64 = list_data(l)
+        let start: u64 = from - gap.to_u64() * 8u64
+        copy_bytes(start, from, list_len(l).to_u64() * 8u64)
+        list_set_start(l, start, cap + gap, 0u32)
+        return true
+    }
     let newcap64: u64 = if cap.to_u64() * 2u64 > mincap.to_u64() { cap.to_u64() * 2u64 } else { mincap.to_u64() }
     let nc: u64 = if newcap64 < 4u64 { 4u64 } else { newcap64 }
     if nc > 0x1fff_ffffu64 { return false }
@@ -1604,11 +1629,10 @@ priv fn list_grow_inner(l: u64, mincap: u32) -> bool needs { std.Unsafe, Heap } 
     let len: u64 = list_len(l).to_u64()
     let old: u64 = list_data(l)
     if old != 0u64 && len != 0u64 { copy_bytes(ndata.to_u64(), old, len * 8u64) }
-    let flags: u32 = list_flags(l)
-    if old != 0u64 && (flags & STATIC) == 0u32 { fixed_free_inner(old.to_u32()) }
+    list_release(l)
     wr32(l, ndata)
     wr32(l + 8u64, nc.to_u32())
-    wr32(l + 12u64, flags & 0xfffffffdu32)
+    wr32(l + 12u64, list_flags(l) & ALLNUM)
     true
 }
 
@@ -1716,6 +1740,16 @@ pub fn rt_list_insert(l: u32, idx: u64, v: u64) {
         if len == 0xffff_ffffu32 { return }
         let index: i64 = list_index(idx, len + 1u32)
         if index < 0 { return }
+        let gap: u32 = list_gap(a)
+        if gap != 0u32 && index < len.to_i64() / 2 {
+            let start: u64 = list_data(a) - 8u64
+            copy_bytes(start, start + 8u64, index.to_u64() * 8u64)
+            list_set_start(a, start, list_cap(a) + 1u32, gap - 1u32)
+            wr64(start + index.to_u64() * 8u64, v)
+            wr32(a + 4u64, len + 1u32)
+            list_note_value(a, v)
+            return
+        }
         if !list_grow_inner(a, len + 1u32) { return }
         let data: u64 = list_data(a)
         let i: i64 = len.to_i64()
@@ -1755,10 +1789,16 @@ pub fn rt_list_delete(l: u32, idx: u64) {
         let index: i64 = list_index(idx, len)
         if index < 0 { return }
         let data: u64 = list_data(a)
-        let i: i64 = index
-        while i + 1 < len.to_i64() {
-            wr64(data + i.to_u64() * 8u64, rd64(data + (i + 1).to_u64() * 8u64))
-            i += 1
+        let gap: u32 = list_gap(a)
+        if index < len.to_i64() / 2 && gap < 0x0fff_ffffu32 {
+            let j: i64 = index
+            while j > 0 {
+                wr64(data + j.to_u64() * 8u64, rd64(data + (j - 1).to_u64() * 8u64))
+                j -= 1
+            }
+            list_set_start(a, data + 8u64, list_cap(a) - 1u32, gap + 1u32)
+        } else {
+            copy_bytes(data + index.to_u64() * 8u64, data + (index + 1).to_u64() * 8u64, (len.to_i64() - index - 1).to_u64() * 8u64)
         }
         wr32(a + 4u64, len - 1u32)
     }
@@ -1891,9 +1931,7 @@ pub fn rt_list_copy(dst: u32, src: u32) {
             if ndata == 0u32 { return }
             copy_bytes(ndata.to_u64(), list_data(s), len.to_u64() * 8u64)
         }
-        let old: u64 = list_data(d)
-        let oldflags: u32 = list_flags(d)
-        if old != 0u64 && (oldflags & STATIC) == 0u32 { fixed_free_inner(old.to_u32()) }
+        list_release(d)
         wr32(d, ndata)
         wr32(d + 4u64, len)
         wr32(d + 8u64, len)
@@ -2816,6 +2854,21 @@ pub fn rt_list_unroot(l: u32) {
     }
 }
 
+/// A clone is gone: forget its list and give the memory back.
+@export("rt_list_drop")
+pub fn rt_list_drop(l: u32) {
+    rt_list_unroot(l)
+    provide { std.Unsafe, Heap } {
+        if l == 0u32 { return }
+        let a: u64 = l.to_u64()
+        list_release(a)
+        wr32(a, 0u32)
+        wr32(a + 4u64, 0u32)
+        wr32(a + 8u64, 0u32)
+        wr32(a + 12u64, ALLNUM)
+    }
+}
+
 @export("rt_gc_maybe")
 pub fn rt_gc_maybe() {
     provide { std.Unsafe, Heap } {
@@ -2958,6 +3011,7 @@ pub fn root(flag: u32) -> u32 {
         rt_root_remove(0u32)
         rt_list_root(0u32)
         rt_list_unroot(0u32)
+        rt_list_drop(0u32)
         rt_gc_maybe()
     }
     0u32

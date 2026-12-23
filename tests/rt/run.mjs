@@ -506,6 +506,29 @@ function listValues(rt, l) {
   return out;
 }
 
+// Long lists used as queues: deletes and inserts near both ends, growth, copies, and freed memory.
+section('list ends', () => {
+  const rt = sharedRT, l = newList(rt), model = [];
+  let next = 0;
+  for (let step = 0; step < 60000; step++) {
+    const grow = (step >> 12) % 3 !== 2, op = ri(10);
+    const near = () => { const k = 1 + ri(4); return ri(2) ? k : model.length + 1 - k; };
+    if (op < (grow ? 6 : 3)) { rt.e.rt_list_push(l, rt.enc(next)); model.push(next++); }
+    else if (op < 9) { const i = near(); rt.e.rt_list_delete(l, rt.enc(i)); if (i >= 1 && i <= model.length) model.splice(i - 1, 1); }
+    else { const i = near(); rt.e.rt_list_insert(l, rt.enc(i), rt.enc('s' + next)); if (i >= 1 && i <= model.length + 1) model.splice(i - 1, 0, 's' + next); next++; }
+    if (step % 251 === 0) {
+      if (step % 5 === 0) rt.e.rt_gc_maybe();
+      const dst = newList(rt); rt.e.rt_list_copy(dst, l);
+      check(JSON.stringify(listValues(rt, l)) === JSON.stringify(model), 'list ends', `step ${step}`);
+      check(JSON.stringify(listValues(rt, dst)) === JSON.stringify(model), 'list ends copy', `step ${step}`);
+      rt.e.rt_list_drop(dst);
+    }
+  }
+  const pages = rt.e.memory.buffer.byteLength;
+  for (let k = 0; k < 300; k++) { const d = newList(rt); for (let i = 0; i < 40000; i++) rt.e.rt_list_push(d, rt.enc(i)); rt.e.rt_list_delete(d, rt.enc(1)); rt.e.rt_list_drop(d); }
+  check(rt.e.memory.buffer.byteLength - pages < 8e6, 'dropped lists give memory back', `${pages} to ${rt.e.memory.buffer.byteLength}`);
+});
+
 section('lists', () => {
   const rt = sharedRT;
   const l = newList(rt);

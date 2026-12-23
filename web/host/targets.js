@@ -185,7 +185,7 @@ export class HostTarget {
         if (varsSize && this.varsPtr) {
             for (const list of this.info.lists || []) {
                 const off = ((list.addr >>> 0) - (this.info.vars >>> 0)) >>> 0;
-                rt.rt_list_unroot(this.varsPtr + off);
+                rt.rt_list_drop(this.varsPtr + off);
             }
             rt.rt_root_remove(this.varsPtr);
             rt.rt_free(this.varsPtr);

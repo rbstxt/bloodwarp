@@ -56,6 +56,7 @@ export class FakeRT {
     rt_root_add (ptr, bytes) { this.roots.set(ptr >>> 0, bytes); }
     rt_root_remove (ptr) { this.roots.delete(ptr >>> 0); }
     rt_list_root (ptr) { this.listRoots.add(ptr >>> 0); }
+    rt_list_drop (ptr) { this.listRoots.delete(ptr >>> 0); }
     rt_list_unroot (ptr) { this.listRoots.delete(ptr >>> 0); }
     rt_list_copy () {}
     rt_gc_maybe () { this.gcCount++; }
